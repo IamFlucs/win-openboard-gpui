@@ -1,3 +1,8 @@
+> **This fork adds a native Windows port written in Rust with [GPUI](https://www.gpui.rs/):
+> [`windows-gpui/`](windows-gpui)**, with a side-by-side comparison with the Mac app and a
+> [Windows download](https://github.com/IamFlucs/win-openboard-gpui/releases/latest).
+> Everything else is upstream [igorsyrbu/openboard](https://github.com/igorsyrbu/openboard).
+
 <p align="center">
   <img src="site/shared/icons/columns-light.png" alt="" width="96" height="96">
 </p>

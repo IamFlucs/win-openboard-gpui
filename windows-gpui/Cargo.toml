@@ -1,0 +1,32 @@
+[workspace]
+members = ["core"]
+
+[package]
+name = "openboard-windows"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "MIT"
+description = "OpenBoard for Windows: a small local project manager (Rust core + gpui)."
+build = "build.rs"
+
+[[bin]]
+name = "OpenBoard"
+path = "src/main.rs"
+
+[dependencies]
+openboard-core = { path = "core" }
+# GPUI (Zed's UI framework) with GPUI Kit's components and Lucide icons, in one crate.
+gpui-kit = "0.12"
+jiff = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[build-dependencies]
+winresource = "0.1"
+
+[profile.release]
+codegen-units = 1
+opt-level = "s"
+lto = true
+strip = true
