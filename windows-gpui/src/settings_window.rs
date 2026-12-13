@@ -250,7 +250,7 @@ impl SettingsView {
                 p,
                 "openboard-cli.exe (next to OpenBoard.exe) lets Claude, Codex or any agent list, add, edit, move and archive work items: `openboard-cli help`, or as an MCP server `openboard-cli mcp`. The window shows their changes within a second.",
             ))
-            .child(div().mt(px(6.)).child(Self::note(p, "OpenBoard for Windows 0.1.0 · based on OpenBoard by Igor Syrbu (MIT) · built with GPUI")))
+            .child(div().mt(px(6.)).child(Self::note(p, concat!("OpenBoard for Windows ", env!("CARGO_PKG_VERSION"), " · based on OpenBoard by Igor Syrbu (MIT) · built with GPUI"))))
     }
 
     fn appearance(&self, p: &Palette, s: &Settings) -> Div {
