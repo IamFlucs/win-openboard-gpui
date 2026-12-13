@@ -5057,6 +5057,7 @@ dependencies = [
  "gpui-kit",
  "jiff",
  "openboard-core",
+ "raw-window-handle",
  "serde",
  "serde_json",
  "winresource",

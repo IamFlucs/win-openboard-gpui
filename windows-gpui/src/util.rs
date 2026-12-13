@@ -49,6 +49,29 @@ pub fn daily_backup(store: &ProjectStore, store_path: &Path) {
     }
 }
 
+/// A backup now, today's file replaced if there is one; where it went.
+pub fn backup_now(store: &ProjectStore, store_path: &Path) -> Result<PathBuf, String> {
+    let dir = store_path.parent().map(|p| p.join("Backups")).ok_or("No data folder")?;
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let file = dir.join(format!("OpenBoard-{}.json", today()));
+    let json = store.export_json().map_err(|e| e.to_string())?;
+    std::fs::write(&file, json).map_err(|e| e.to_string())?;
+    Ok(file)
+}
+
+/// When the newest backup in `dir` was written, as "12/12/2026 20:27".
+pub fn last_backup(dir: &Path) -> Option<String> {
+    let newest = std::fs::read_dir(dir)
+        .ok()?
+        .filter_map(|e| e.ok())
+        .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
+        .filter_map(|e| e.metadata().ok()?.modified().ok())
+        .max()?;
+    let ms = newest.duration_since(std::time::UNIX_EPOCH).ok()?.as_millis() as i64;
+    let ts = jiff::Timestamp::from_millisecond(ms).ok()?;
+    Some(ts.to_zoned_datetime(jiff::tz::TimeZone::system()).strftime("%d/%m/%Y %H:%M").to_string())
+}
+
 pub fn today() -> Date {
     Zoned::now().date()
 }
@@ -88,8 +111,16 @@ pub fn due_this_week(value: &str) -> bool {
 
 pub fn format_millis(ms: i64) -> String {
     match jiff::Timestamp::from_millisecond(ms) {
-        Ok(ts) => ts.to_zoned_datetime(jiff::tz::TimeZone::system()).strftime("%b %-d, %Y at %H:%M").to_string(),
+        Ok(ts) => ts.to_zoned_datetime(jiff::tz::TimeZone::system()).strftime("%-d %b %Y at %H:%M").to_string(),
         Err(_) => String::new(),
+    }
+}
+
+/// A Git commit time (ISO 8601 with its offset) in this computer's time zone: "06 Dec 2026 12:34".
+pub fn format_commit_date(iso: &str) -> String {
+    match iso.parse::<jiff::Timestamp>() {
+        Ok(ts) => ts.to_zoned_datetime(jiff::tz::TimeZone::system()).strftime("%d %b %Y %H:%M").to_string(),
+        Err(_) => iso.to_string(),
     }
 }
 

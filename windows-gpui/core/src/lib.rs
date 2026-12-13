@@ -4,6 +4,7 @@ pub mod agent;
 pub mod cli;
 mod db;
 mod error;
+mod git;
 mod model;
 pub mod previous;
 mod search;
@@ -11,6 +12,7 @@ mod store;
 mod transfer;
 
 pub use error::CoreError;
+pub use git::{CommitDetails, GitCommit};
 pub use model::{
     Cycle, Lane, Module, NewProject, Pin, PinKind, Priority, Project, TaskChange, TaskItem, TaskKind, TaskLabel,
     TaskStatus, ThemeMode,

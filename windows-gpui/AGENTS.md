@@ -27,15 +27,18 @@ openboard-cli tasks WEB [--status doing] [--label Bug] [--module Launch] [--all]
 openboard-cli show WEB-12                               one item with notes and change history
 openboard-cli search "header bug" [--limit 20]          search every project
 openboard-cli add WEB "Title" [--notes …] [--status todo] [--priority high] [--type bug]
-              [--due 2026-12-01] [--label Bug] [--label Design] [--module Launch] [--top]
+              [--due 2026-12-01] [--label Bug] [--label Design] [--module Launch]
+              [--commit-id 8019531] [--top]
 openboard-cli edit WEB-12 [--title …] [--notes …] [--append-notes …] [--status doing]
               [--priority …] [--type …] [--due 2026-12-01 | --no-due]
               [--label …]… [--add-label …] [--remove-label …] [--module … | --no-module]
+              [--commit-id … | --no-commit-id]
 openboard-cli move WEB-12 "In Progress"                 same as edit --status
 openboard-cli done WEB-12                               move to the Done lane
 openboard-cli archive WEB-12                            hide it from the board; kept, with its history
 openboard-cli restore WEB-12                            bring an archived item back to its lane
 openboard-cli delete WEB-12 --yes                       delete for good (no undo); prefer archive
+openboard-cli repository WEB "C:\code\site"             link the project's local Git repository ("" unlinks)
 openboard-cli mcp                                       run as an MCP server on stdin and stdout
 ```
 
@@ -44,11 +47,16 @@ Notes are Markdown (headings, lists, `- [ ]` checklists, quotes, code, bold, ita
 `--label` repeats; on `edit` it replaces all labels, while `--add-label` and `--remove-label`
 change some. `--append-notes` adds a paragraph to the notes; prefer it to rewriting `--notes`.
 
+A commit ID (short or full) resolves in the project's linked Git repository to the full hash and
+Git's committer timestamp (`commit_date`, read-only). Link the repository first, in the app's
+Project settings or with `repository`. The repository path stays on this computer: exports leave it
+out.
+
 ## MCP
 
 Add it to Claude Code with `claude mcp add openboard -- "<folder>\openboard-cli.exe" mcp`. Tools: `list_projects`,
 `list_tasks`, `get_task`, `search_tasks`, `create_task`, `update_task`, `archive_task`,
-`restore_task`. They take the same fields as the command, in snake_case (`append_notes`,
+`restore_task`, `set_project_repository`. They take the same fields as the command, in snake_case (`append_notes`,
 `add_labels`, `include_done`, `archived`). There is no delete tool: archive instead, which the user
 can undo in the app.
 
@@ -64,6 +72,12 @@ can undo in the app.
 
 `~/Library/Application Support/OpenBoard/OpenBoard.sqlite`. Pass `--store <path>` or set
 `OPENBOARD_STORE` to use another file, for example a copy in `/tmp` for trying things out.
+
+## Who made a change
+
+Each change in a work item's History records who made it: nobody for the app, the MCP client's name
+for MCP, and `cli` for the command line, or the value of `OPENBOARD_ACTOR` when it is set (for
+example `OPENBOARD_ACTOR=claude-code`). `get_task` returns it as `actor` in each history entry.
 
 <!-- The app's built-in guide (`openboard-cli help`, the MCP server's instructions) ends above this line. -->
 

@@ -3,7 +3,6 @@
 
 use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::component::button::Button;
-use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{IconName, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -14,11 +13,12 @@ use openboard_core::PinKind;
 
 use std::time::Duration;
 
+use crate::menus::Entry;
 use crate::app::{Command, Filters, LabelDrag, OpenBoard};
 use crate::dialogs;
 use crate::settings::Page;
 use crate::theme::{self, Palette, icon, ui_icon};
-use crate::ui::{View, eid, item, nav_row, window_controls};
+use crate::ui::{eid, nav_row, window_controls};
 
 /// How far a pressed label moves before it lifts for reordering (less is still a click).
 const DRAG_THRESHOLD: f32 = 3.;
@@ -49,7 +49,6 @@ impl OpenBoard {
     pub fn render_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = crate::theme::sidebar_palette(self.shown_project().as_ref(), cx);
         let data = self.data.clone();
-        let view = cx.entity().downgrade();
 
         // Where the system title bar was: the window buttons, the button that folds the sidebar,
         // and the rest of the row moves the window.
@@ -121,7 +120,11 @@ impl OpenBoard {
                     move |d, t| d.left(px(-dir * width * t)).opacity(1. - t),
                 )
         });
-        let current_body = self.sidebar_body(self.current_project(), &palette, window, cx);
+        let current_body = if self.new_project.is_some() {
+            self.render_new_project(&palette, cx)
+        } else {
+            self.sidebar_body(self.current_project(), &palette, window, cx)
+        };
         let animate_in = old_body.is_some();
         let new_body = div().relative().size_full().flex().flex_col().child(current_body);
         let body = div()
@@ -132,6 +135,14 @@ impl OpenBoard {
             .flex()
             .flex_col()
             .children(old_body)
+            // A right-click on the menus, a label or an empty spot: the project's menu. Pinned
+            // items and modules keep their own (Pin/Unpin) and stop it reaching here.
+            .when_some(self.project.clone().filter(|_| self.new_project.is_none()), |d, pid| {
+                d.on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |this, e: &MouseDownEvent, _, cx| this.open_context_glass(format!("project-menu:{pid}"), e.position, cx)),
+                )
+            })
             .map(|d| {
                 if animate_in {
                     d.child(new_body.with_animation(
@@ -234,9 +245,9 @@ impl OpenBoard {
                     )
                     .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
                     .on_click(cx.listener(move |this, _, window, cx| this.open_project(&id, window, cx)))
-                    .context_menu({
-                        let (view, pid) = (view.clone(), p.id.clone());
-                        move |menu, _, _| project_menu(menu, &view, &pid)
+                    .on_mouse_down(MouseButton::Right, {
+                        let key = format!("project-menu:{}", p.id);
+                        cx.listener(move |this, e: &MouseDownEvent, _, cx| this.open_context_glass(key.clone(), e.position, cx))
                     })
             }))
             .with_animation(
@@ -268,6 +279,14 @@ impl OpenBoard {
                 .child(ui_icon(glyph, 18., accent))
                 .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
         };
+        // A project's right-click menu, when one is open.
+        let project_context = match self.glass_menu.clone().filter(|k| k.starts_with("project-menu:")) {
+            Some(key) => {
+                let entries = project_entries(&key["project-menu:".len()..]);
+                self.context_glass(&key, entries, &palette, cx)
+            }
+            None => None,
+        };
         let bottom = h_flex()
             .flex_shrink_0()
             .gap(px(2.))
@@ -283,21 +302,40 @@ impl OpenBoard {
             );
 
         v_flex()
+            .id("sidebar")
             .size_full()
             .pt(px(4.))
             .pb(px(8.))
             .pl(px(8.))
             .pr(px(2.))
+            // Shift+wheel, or a sideways swipe on a touchpad, goes to the next or previous project.
+            .on_scroll(cx.listener(|this, e: &ScrollEvent, window, cx| {
+                if !this.settings.scroll_projects {
+                    return;
+                }
+                let delta = e.delta.pixel_delta(px(20.));
+                let (x, y) = (f32::from(delta.x), f32::from(delta.y));
+                let step = if e.modifiers.shift { if x.abs() > y.abs() { x } else { y } } else if x.abs() > y.abs() * 1.5 { x } else { return };
+                cx.stop_propagation();
+                this.project_swipe += step;
+                let ready = this.project_swiped.is_none_or(|at| at.elapsed().as_millis() > 350);
+                if this.project_swipe.abs() >= 60. && ready {
+                    let step = if this.project_swipe < 0. { 1 } else { -1 };
+                    this.project_swipe = 0.;
+                    this.project_swiped = Some(std::time::Instant::now());
+                    this.step_project(step, window, cx);
+                }
+            }))
             .child(top)
             .child(body)
             .child(bottom)
+            .children(project_context)
     }
 
     /// The sidebar's menus for one project: its pages, pins, modules and labels.
     fn sidebar_body(&mut self, project: Option<openboard_core::Project>, palette: &Palette, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let palette = palette.clone();
         let data = self.data.clone();
-        let view = cx.entity().downgrade();
         let muted = palette.muted;
         let _ = &window;
         match project {
@@ -346,7 +384,7 @@ impl OpenBoard {
                         page == Page::Items && module_filter.is_none() && label_filter.is_empty(),
                         None,
                     ))
-                    .child(page_row("nav-modules", Lucide::Box, "Modules", Page::Modules, page == Page::Modules, None))
+                    .child(page_row("nav-modules", Lucide::Package, "Modules", Page::Modules, page == Page::Modules, None))
                     .child(page_row("nav-labels", Lucide::Tag, "Labels", Page::Labels, page == Page::Labels, None))
                     .when(archived > 0, |d| {
                         d.child(page_row(
@@ -372,31 +410,19 @@ impl OpenBoard {
                                     let selected = self.selected.as_deref() == Some(t.id.as_str());
                                     let id = t.id.clone();
                                     let row = nav_row(eid("pin", &t.id), &palette, theme::kind_icon(t.kind), t.title.clone(), selected, Some(data.key(t)))
-                                        .on_click(cx.listener(move |this, _, window, cx| this.open_task(&id, window, cx)))
-                                        .context_menu({
-                                            let (view, item_id, pid) = (view.clone(), pin.item_id.clone(), pid.clone());
-                                            move |menu, _, _| {
-                                                let (item_id, pid) = (item_id.clone(), pid.clone());
-                                                menu.item(item("Unpin", &view, move |this, _, cx| this.toggle_pin(PinKind::Task, &item_id, &pid, cx)))
-                                            }
-                                        });
+                                        .on_click(cx.listener(move |this, _, window, cx| this.open_task(&id, window, cx)));
+                                    let row = self.pin_glass(row, PinKind::Task, &pin.item_id, &pid, true, &palette, cx);
                                     list = list.child(row);
                                 }
                                 PinKind::Module => {
                                     let Some(m) = data.module(&project.id, &pin.item_id) else { continue };
                                     let selected = page == Page::Items && module_filter.as_deref() == Some(m.id.as_str());
                                     let (mid, p2) = (m.id.clone(), pid.clone());
-                                    let row = nav_row(eid("pinm", &m.id), &palette, icon(Lucide::Box, 15., muted), m.name.clone(), selected, None)
+                                    let row = nav_row(eid("pinm", &m.id), &palette, icon(Lucide::Package, 15., muted), m.name.clone(), selected, None)
                                         .on_click(cx.listener(move |this, _, window, cx| {
                                             this.run(Command::OpenModule(p2.clone(), mid.clone()), window, cx)
-                                        }))
-                                        .context_menu({
-                                            let (view, item_id, pid) = (view.clone(), pin.item_id.clone(), pid.clone());
-                                            move |menu, _, _| {
-                                                let (item_id, pid) = (item_id.clone(), pid.clone());
-                                                menu.item(item("Unpin", &view, move |this, _, cx| this.toggle_pin(PinKind::Module, &item_id, &pid, cx)))
-                                            }
-                                        });
+                                        }));
+                                    let row = self.pin_glass(row, PinKind::Module, &pin.item_id, &pid, true, &palette, cx);
                                     list = list.child(row);
                                 }
                                 PinKind::Cycle => {}
@@ -405,28 +431,56 @@ impl OpenBoard {
                     }
                 }
 
-                // Modules.
-                let modules = data.modules(&project.id).clone();
-                if !modules.is_empty() {
+                // Modules, reordered by dragging like the labels below.
+                let mut modules = data.modules(&project.id).clone();
+                let module_drag = self.label_drag.as_ref().filter(|d| d.modules);
+                if let Some(drag) = module_drag {
+                    modules.sort_by_key(|m| drag.order.iter().position(|id| *id == m.id).unwrap_or(usize::MAX));
+                }
+                let lifted_module = module_drag.map(|d| d.id.clone());
+                if !modules.is_empty() && self.settings.sidebar_sections {
                     let open = self.section_open("modules");
                     list = list.child(self.section_title("modules", "Modules", &palette, cx));
                     if open {
+                        let top = self.module_top.clone();
+                        let mut rows = v_flex().child(div().h(px(0.))).on_children_prepainted(move |bounds, _, _| {
+                            if let Some(first) = bounds.first() {
+                                top.set(first.top());
+                            }
+                        });
                         for m in &modules {
                             let selected = page == Page::Items && module_filter.as_deref() == Some(m.id.as_str());
                             let pinned = pins.iter().any(|p| p.item_id == m.id);
-                            let (mid, p2) = (m.id.clone(), pid.clone());
-                            let row = nav_row(eid("mod", &m.id), &palette, icon(Lucide::Box, 15., muted), m.name.clone(), selected, None)
-                                .on_click(cx.listener(move |this, _, window, cx| this.run(Command::OpenModule(p2.clone(), mid.clone()), window, cx)))
-                                .context_menu({
-                                    let (view, mid, pid) = (view.clone(), m.id.clone(), pid.clone());
-                                    move |menu, _, _| {
-                                        let (mid, pid) = (mid.clone(), pid.clone());
-                                        let label = if pinned { "Unpin" } else { "Pin to sidebar" };
-                                        menu.item(item(label, &view, move |this, _, cx| this.toggle_pin(PinKind::Module, &mid, &pid, cx)))
+                            let lifted = lifted_module.as_deref() == Some(m.id.as_str());
+                            let (mid, p2, pressed) = (m.id.clone(), pid.clone(), m.id.clone());
+                            let row = nav_row(eid("mod", &m.id), &palette, icon(Lucide::Package, 15., muted), m.name.clone(), selected, None)
+                                .mb(px(LABEL_SLOT - 30.))
+                                .when(lifted, |d| d.opacity(0.))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, e: &MouseDownEvent, _, _| {
+                                        this.label_click_eaten = false;
+                                        this.label_press = Some((pressed.clone(), e.position.y, true));
+                                    }),
+                                )
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    if this.label_drag.is_some() || std::mem::take(&mut this.label_click_eaten) {
+                                        return;
                                     }
-                                });
-                            list = list.child(row);
+                                    this.run(Command::OpenModule(p2.clone(), mid.clone()), window, cx)
+                                }));
+                            let row = self.pin_glass(row, PinKind::Module, &m.id, &pid, pinned, &palette, cx);
+                            let shift = self.label_shift.0.get(&m.id).copied();
+                            rows = match shift {
+                                Some(from) => rows.child(row.relative().with_animation(
+                                    ElementId::NamedInteger(format!("module-shift-{}", m.id).into(), self.label_shift.1 as u64),
+                                    Animation::new(Duration::from_millis(180)).with_easing(ease_out_cubic),
+                                    move |row, t| row.top(px(from * (1. - t))),
+                                )),
+                                None => rows.child(row),
+                            };
                         }
+                        list = list.child(rows);
                     }
                 }
 
@@ -434,11 +488,12 @@ impl OpenBoard {
                 // Labels. Pressing one and moving lifts it: a copy follows the pointer while the others slide out
                 // of its way, and letting go saves the order (`end_label_drag`).
                 let mut labels = data.labels(&project.id).clone();
-                let dragging = self.label_drag.as_ref().map(|d| d.id.clone());
-                if let Some(drag) = &self.label_drag {
+                let label_drag = self.label_drag.as_ref().filter(|d| !d.modules);
+                let dragging = label_drag.map(|d| d.id.clone());
+                if let Some(drag) = label_drag {
                     labels.sort_by_key(|l| drag.order.iter().position(|id| *id == l.id).unwrap_or(usize::MAX));
                 }
-                if !labels.is_empty() {
+                if !labels.is_empty() && self.settings.sidebar_sections {
                     let open = self.section_open("labels");
                     list = list.child(self.section_title("labels", "Labels", &palette, cx));
                     if open {
@@ -460,7 +515,7 @@ impl OpenBoard {
                                     MouseButton::Left,
                                     cx.listener(move |this, e: &MouseDownEvent, _, _| {
                                         this.label_click_eaten = false;
-                                        this.label_press = Some((pressed.clone(), e.position.y));
+                                        this.label_press = Some((pressed.clone(), e.position.y, false));
                                     }),
                                 )
                                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -487,8 +542,19 @@ impl OpenBoard {
                     }
                 }
 
-                // The lifted label's copy under the pointer.
+                // The lifted row's copy under the pointer.
                 if let Some(drag) = &self.label_drag
+                    && drag.modules
+                    && let Some(m) = modules.iter().find(|m| m.id == drag.id)
+                {
+                    let ghost = nav_row(eid("mod-ghost", &m.id), &palette, icon(Lucide::Package, 15., muted), m.name.clone(), true, None)
+                        .w(px(self.settings.sidebar_width - 10.))
+                        .shadow_lg()
+                        .cursor_grabbing();
+                    list = list.child(deferred(anchored().position(point(px(8.), drag.y - drag.grab)).child(ghost)).with_priority(1));
+                }
+                if let Some(drag) = &self.label_drag
+                    && !drag.modules
                     && let Some(l) = labels.iter().find(|l| l.id == drag.id)
                 {
                     let ghost = nav_row(eid("lab-ghost", &l.id), &palette, theme::dot(theme::named_color(&l.color), 9.), l.name.clone(), true, None)
@@ -503,32 +569,57 @@ impl OpenBoard {
         }
     }
 
-    /// A pressed label that moves `DRAG_THRESHOLD` lifts for reordering.
+    /// A right-click on a sidebar row opens a glass menu to pin or unpin it.
+    fn pin_glass(&mut self, row: Stateful<Div>, kind: PinKind, item_id: &str, pid: &str, pinned: bool, palette: &Palette, cx: &mut Context<Self>) -> Stateful<Div> {
+        let key = format!("pin-menu:{}:{item_id}", if pinned { "on" } else { "off" });
+        let (item, project) = (item_id.to_string(), pid.to_string());
+        let label = if pinned { "Unpin" } else { "Pin to sidebar" };
+        let glyph = if pinned { Lucide::PinOff } else { Lucide::Pin };
+        let muted = palette.muted;
+        let entries = vec![Entry::new(label, false, move |this, cx| this.toggle_pin(kind, &item, &project, cx)).lead(move || icon(glyph, 14., muted).into_any_element())];
+        let open_key = key.clone();
+        let menu = self.context_glass(&key, entries, palette, cx);
+        row.on_mouse_down(
+            MouseButton::Right,
+            cx.listener(move |this, e: &MouseDownEvent, _, cx| {
+                cx.stop_propagation();
+                this.open_context_glass(open_key.clone(), e.position, cx)
+            }),
+        )
+            .children(menu)
+    }
+
+    /// A pressed label or module that moves `DRAG_THRESHOLD` lifts for reordering.
     pub fn press_label_move(&mut self, y: Pixels, cx: &mut Context<Self>) {
-        let Some((id, start)) = self.label_press.clone() else { return };
+        let Some((id, start, _)) = self.label_press.clone() else { return };
         if self.label_drag.is_none() && f32::from((y - start).abs()) >= DRAG_THRESHOLD {
             self.start_label_drag(&id, cx);
         }
     }
 
     fn start_label_drag(&mut self, id: &str, cx: &mut Context<Self>) {
-        let Some((pressed, y)) = self.label_press.clone() else { return };
+        let Some((pressed, y, modules)) = self.label_press.clone() else { return };
         if pressed != id || self.label_drag.is_some() {
             return;
         }
         let Some(project) = self.project.clone() else { return };
-        let order: Vec<String> = self.data.labels(&project).iter().map(|l| l.id.clone()).collect();
+        let order: Vec<String> = if modules {
+            self.data.modules(&project).iter().map(|m| m.id.clone()).collect()
+        } else {
+            self.data.labels(&project).iter().map(|l| l.id.clone()).collect()
+        };
         let index = order.iter().position(|x| x == id).unwrap_or(0);
-        let grab = y - self.label_top.get() - px(index as f32 * LABEL_SLOT);
-        self.label_drag = Some(LabelDrag { id: id.to_string(), order, y, grab });
+        let top = if modules { self.module_top.get() } else { self.label_top.get() };
+        let grab = y - top - px(index as f32 * LABEL_SLOT);
+        self.label_drag = Some(LabelDrag { id: id.to_string(), modules, order, y, grab });
         cx.notify();
     }
 
     /// The pointer moved (anywhere in the window): the lifted label follows it and takes the slot
     /// under its middle; the rows it passes slide over.
     pub fn drag_label_to(&mut self, y: Pixels, cx: &mut Context<Self>) {
-        let top = self.label_top.get();
         let Some(drag) = &mut self.label_drag else { return };
+        let top = if drag.modules { self.module_top.get() } else { self.label_top.get() };
         drag.y = y;
         let middle = y - drag.grab + px(15.) - top;
         let slots = drag.order.len();
@@ -557,7 +648,11 @@ impl OpenBoard {
         self.label_click_eaten = true;
         self.label_shift.0.clear();
         let index = drag.order.iter().position(|x| *x == drag.id).unwrap_or(0) as u32;
-        self.exec(cx, |s| s.move_label(drag.id, index));
+        if drag.modules {
+            self.exec(cx, |s| s.move_module(drag.id, index));
+        } else {
+            self.exec(cx, |s| s.move_label(drag.id, index));
+        }
     }
 
     fn section_open(&self, key: &str) -> bool {
@@ -590,58 +685,72 @@ impl OpenBoard {
 }
 
 /// The one project menu (sidebar header, bottom bar dots, page header).
-pub fn project_menu(menu: PopupMenu, view: &View, project_id: &str) -> PopupMenu {
+
+/// A project's menu: the page header's ⋯ and the sidebar's right-click.
+pub fn project_entries(project_id: &str) -> Vec<Entry> {
     let pid = project_id.to_string();
-    let p1 = pid.clone();
-    let p2 = pid.clone();
-    let p3 = pid.clone();
-    let p4 = pid.clone();
-    let p5 = pid.clone();
-    let p6 = pid.clone();
-    let p7 = pid.clone();
-    menu.item(item("Open", view, move |this, window, cx| this.run(Command::OpenProject(p1.clone()), window, cx)))
-        .item(item("Project settings…", view, move |this, window, cx| {
-            if let Some(p) = this.data.project(&p2).cloned() {
+    let id = move || pid.clone();
+    let (p1, p2, p3, p4, p5, p6, p7, p8, p9, p10, p11) = (id(), id(), id(), id(), id(), id(), id(), id(), id(), id(), id());
+    vec![
+        Entry::act("Change Icon…", move |this, window, cx| this.change_project_icon(&p1, window, cx)).glyph(Lucide::FaceSlightlySmiling).hint("Ctrl+Alt+I"),
+        Entry::act("Rename", move |this, window, cx| this.rename_project(&p2, window, cx)).glyph(Lucide::TextCursorInput).hint("Ctrl+Alt+R"),
+        Entry::act("Edit Theme…", move |this, window, cx| {
+            this.open_project(&p3, window, cx);
+            this.toggle_theme_editor(Some(p3.clone()), cx);
+        })
+        .glyph(Lucide::Palette)
+        .hint("Ctrl+Shift+T"),
+        Entry::act("Project Settings…", move |this, window, cx| {
+            if let Some(p) = this.data.project(&p4).cloned() {
                 dialogs::open_project(this, Some(p), window, cx);
             }
-        }))
-        .item(item("Edit theme…", view, {
-            let id = pid.clone();
-            move |this, window, cx| {
-                this.open_project(&id, window, cx);
-                this.toggle_theme_editor(Some(id.clone()), cx);
-            }
-        }))
-        .item(item("New work item…", view, move |this, window, cx| {
-            this.open_project(&p3, window, cx);
-            this.new_task_dialog(None, window, cx);
-        }))
-        .separator()
-        .item(item("Move left", view, move |this, _, cx| {
-            let i = this.data.projects.iter().position(|x| x.id == p4).unwrap_or(0);
+        })
+        .glyph(Lucide::Settings)
+        .hint("Ctrl+Alt+,"),
+        Entry::Separator,
+        Entry::act("New Module…", move |this, window, cx| {
+            this.open_project(&p5, window, cx);
+            this.new_module(window, cx);
+        })
+        .glyph(Lucide::Package)
+        .hint("Ctrl+Alt+M"),
+        Entry::Separator,
+        Entry::new("Export Project…", false, move |this, cx| this.export(Some(p6.clone()), cx)).glyph(Lucide::Upload).hint("Ctrl+Alt+E"),
+        Entry::act("Archived Work Items…", move |this, window, cx| {
+            this.open_project(&p7, window, cx);
+            this.page = Page::Archived;
+            cx.notify();
+        })
+        .glyph(Lucide::Inbox),
+        Entry::new("Move Left", false, move |this, cx| {
+            let i = this.data.projects.iter().position(|x| x.id == p8).unwrap_or(0);
             if i > 0 {
-                let id = p4.clone();
+                let id = p8.clone();
                 this.exec(cx, |s| s.move_project(id, (i - 1) as u32));
             }
-        }))
-        .item(item("Move right", view, move |this, _, cx| {
-            let i = this.data.projects.iter().position(|x| x.id == p5).unwrap_or(0);
+        })
+        .glyph(Lucide::ChevronLeft),
+        Entry::new("Move Right", false, move |this, cx| {
+            let i = this.data.projects.iter().position(|x| x.id == p9).unwrap_or(0);
             if i + 1 < this.data.projects.len() {
-                let id = p5.clone();
+                let id = p9.clone();
                 this.exec(cx, |s| s.move_project(id, (i + 1) as u32));
             }
-        }))
-        .item(item("Export project…", view, move |this, _, cx| this.export(Some(p6.clone()), cx)))
-        .separator()
-        .item(item("Archive project", view, move |this, _, cx| {
-            let id = p7.clone();
+        })
+        .glyph(Lucide::ChevronRight),
+        Entry::Separator,
+        Entry::new("Archive Project", false, move |this, cx| {
+            let id = p10.clone();
             this.exec(cx, |s| s.set_project_archived(id, true));
-        }))
-        .item(
-            PopupMenuItem::new("Delete project…").danger().on_click(crate::ui::call(view, move |this, window, cx| {
-                if let Some(p) = this.data.project(&pid).cloned() {
-                    dialogs::open_delete_project(this, p.id, p.name, window, cx);
-                }
-            })),
-        )
+        })
+        .glyph(Lucide::Archive)
+        .hint("Ctrl+Alt+A"),
+        Entry::act("Delete Project…", move |this, window, cx| {
+            if let Some(p) = this.data.project(&p11).cloned() {
+                dialogs::open_delete_project(this, p.id, p.name, window, cx);
+            }
+        })
+        .glyph(Lucide::Trash)
+        .danger(),
+    ]
 }

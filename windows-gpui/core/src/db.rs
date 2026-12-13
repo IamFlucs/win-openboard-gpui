@@ -19,6 +19,9 @@ const MIGRATIONS: &[Migration] = &[
     add_pins,
     add_task_history,
     add_task_archive,
+    add_task_commit_metadata,
+    add_project_repository,
+    add_history_actor,
 ];
 
 pub(crate) const DEFAULT_LANES: [(&str, TaskStatus); 4] = [
@@ -36,7 +39,7 @@ const LANE_COLUMNS: &str = "id, project_id, name, status, sort_order";
 const TASK_COLUMNS: &str = "t.id, t.project_id, t.lane_id, t.title, t.notes, t.status, t.priority, t.due_date, \
      t.sort_order, t.created_at, t.completed_at, t.number, \
      (SELECT group_concat(tl.label_id, ',') FROM task_label tl WHERE tl.task_id = t.id), \
-     t.kind, t.cycle_id, t.module_id, t.archived_at";
+     t.kind, t.cycle_id, t.module_id, t.archived_at, t.commit_id, t.commit_date";
 
 pub(crate) fn prepare(conn: &Connection) -> Result<(), CoreError> {
     // The app and the `openboard` command can write at once; wait for the other instead of failing.
@@ -256,6 +259,26 @@ fn add_project_themes(conn: &Connection) -> Result<(), CoreError> {
 }
 
 /// Archived tasks leave the board but stay in the store, ready to restore.
+/// A task can point to the Git commit behind it: the full hash and Git's committer timestamp.
+fn add_task_commit_metadata(conn: &Connection) -> Result<(), CoreError> {
+    conn.execute_batch("ALTER TABLE task ADD COLUMN commit_id TEXT; ALTER TABLE task ADD COLUMN commit_date TEXT;")?;
+    Ok(())
+}
+
+/// Where a project's local Git working tree is. A path of this machine: never exported.
+/// Who made each change; existing ones were made in the app.
+fn add_history_actor(conn: &Connection) -> Result<(), CoreError> {
+    conn.execute_batch("ALTER TABLE task_change ADD COLUMN actor TEXT NOT NULL DEFAULT '';")?;
+    Ok(())
+}
+
+fn add_project_repository(conn: &Connection) -> Result<(), CoreError> {
+    conn.execute_batch(
+        "CREATE TABLE project_repository (project_id TEXT PRIMARY KEY REFERENCES project(id) ON DELETE CASCADE, path TEXT NOT NULL);",
+    )?;
+    Ok(())
+}
+
 fn add_task_archive(conn: &Connection) -> Result<(), CoreError> {
     conn.execute_batch("ALTER TABLE task ADD COLUMN archived_at INTEGER;")?;
     Ok(())
@@ -281,20 +304,20 @@ fn add_task_history(conn: &Connection) -> Result<(), CoreError> {
 
 pub(crate) fn record_change(conn: &Connection, change: &TaskChange) -> Result<(), CoreError> {
     conn.prepare_cached(
-        "INSERT INTO task_change (task_id, at, field, old_value, new_value) VALUES (?1, ?2, ?3, ?4, ?5)",
+        "INSERT INTO task_change (task_id, at, field, old_value, new_value, actor) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
     )?
-    .execute(params![change.task_id, change.at, change.field, change.old_value, change.new_value])?;
+    .execute(params![change.task_id, change.at, change.field, change.old_value, change.new_value, change.actor])?;
     Ok(())
 }
 
-/// The task's most recent change: its row number, time, field, and old value.
-pub(crate) fn latest_change(conn: &Connection, task_id: &str) -> Result<Option<(i64, i64, String, String)>, CoreError> {
+/// The task's most recent change: its row number, time, field, old value, and who made it.
+pub(crate) fn latest_change(conn: &Connection, task_id: &str) -> Result<Option<(i64, i64, String, String, String)>, CoreError> {
     let mut statement = conn.prepare_cached(
-        "SELECT seq, at, field, old_value FROM task_change WHERE task_id = ?1 ORDER BY at DESC, seq DESC LIMIT 1",
+        "SELECT seq, at, field, old_value, actor FROM task_change WHERE task_id = ?1 ORDER BY at DESC, seq DESC LIMIT 1",
     )?;
     let mut rows = statement.query([task_id])?;
     Ok(match rows.next()? {
-        Some(row) => Some((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        Some(row) => Some((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
         None => None,
     })
 }
@@ -315,7 +338,7 @@ pub(crate) fn delete_change(conn: &Connection, seq: i64) -> Result<(), CoreError
 pub(crate) fn task_changes(conn: &Connection, task_id: Option<&str>) -> Result<Vec<TaskChange>, CoreError> {
     let order = if task_id.is_some() { "DESC" } else { "ASC" };
     let sql = format!(
-        "SELECT task_id, at, field, old_value, new_value FROM task_change
+        "SELECT task_id, at, field, old_value, new_value, actor FROM task_change
          WHERE ?1 IS NULL OR task_id = ?1 ORDER BY at {order}, seq {order}"
     );
     let changes = conn
@@ -327,6 +350,7 @@ pub(crate) fn task_changes(conn: &Connection, task_id: Option<&str>) -> Result<V
                 field: row.get(2)?,
                 old_value: row.get(3)?,
                 new_value: row.get(4)?,
+                actor: row.get(5)?,
             })
         })?
         .collect::<Result<_, _>>()?;
@@ -408,6 +432,20 @@ pub(crate) fn delete_pin_for_item(conn: &Connection, kind: PinKind, item_id: &st
 
 pub(crate) fn set_pin_order(conn: &Connection, ordered_ids: &[String]) -> Result<(), CoreError> {
     let mut statement = conn.prepare_cached("UPDATE pin SET sort_order = ?2 WHERE id = ?1")?;
+    for (order, id) in ordered_ids.iter().enumerate() {
+        statement.execute(params![id, order as i64])?;
+    }
+    Ok(())
+}
+
+pub(crate) fn project_repository(conn: &Connection, project_id: &str) -> Result<Option<String>, CoreError> {
+    let mut statement = conn.prepare_cached("SELECT path FROM project_repository WHERE project_id = ?1")?;
+    let mut rows = statement.query([project_id])?;
+    Ok(rows.next()?.map(|row| row.get(0)).transpose()?)
+}
+
+pub(crate) fn set_module_order(conn: &Connection, ordered_ids: &[String]) -> Result<(), CoreError> {
+    let mut statement = conn.prepare_cached("UPDATE module SET sort_order = ?2 WHERE id = ?1")?;
     for (order, id) in ordered_ids.iter().enumerate() {
         statement.execute(params![id, order as i64])?;
     }
@@ -515,6 +553,8 @@ fn task_from_row(row: &Row) -> rusqlite::Result<TaskItem> {
         cycle_id: row.get(14)?,
         module_id: row.get(15)?,
         archived_at: row.get(16)?,
+        commit_id: row.get(17)?,
+        commit_date: row.get(18)?,
     })
 }
 
@@ -864,15 +904,17 @@ pub(crate) fn task(conn: &Connection, id: &str) -> Result<TaskItem, CoreError> {
 pub(crate) fn upsert_task(conn: &Connection, task: &TaskItem) -> Result<(), CoreError> {
     conn.prepare_cached(
         "INSERT INTO task (id, project_id, lane_id, title, notes, status, priority, due_date, sort_order,
-                           created_at, completed_at, number, kind, cycle_id, module_id, archived_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+                           created_at, completed_at, number, kind, cycle_id, module_id, archived_at,
+                           commit_id, commit_date)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
          ON CONFLICT (id) DO UPDATE SET
              project_id = excluded.project_id, lane_id = excluded.lane_id, title = excluded.title,
              notes = excluded.notes, status = excluded.status, priority = excluded.priority,
              due_date = excluded.due_date, sort_order = excluded.sort_order,
              created_at = excluded.created_at, completed_at = excluded.completed_at,
              number = excluded.number, kind = excluded.kind, cycle_id = excluded.cycle_id,
-             module_id = excluded.module_id, archived_at = excluded.archived_at",
+             module_id = excluded.module_id, archived_at = excluded.archived_at,
+             commit_id = excluded.commit_id, commit_date = excluded.commit_date",
     )?
     .execute(params![
         task.id,
@@ -890,7 +932,9 @@ pub(crate) fn upsert_task(conn: &Connection, task: &TaskItem) -> Result<(), Core
         task.kind,
         task.cycle_id,
         task.module_id,
-        task.archived_at
+        task.archived_at,
+        task.commit_id,
+        task.commit_date
     ])?;
     Ok(())
 }

@@ -22,7 +22,8 @@ This is an independent port, separate from the upstream C#/WinUI port in [`../wi
 
 Left: the Mac app's own screenshots (`site/shared/shots`). Right: this port on the same demo data
 (`OPENBOARD_SEED=demo`), window 1600×928, Windows 11. Dates differ because the shots were taken on
-different days.
+different days. The Windows shots are from the first release (0.1.0); the app has changed since (see
+[Features](#features)).
 
 | | macOS (upstream, SwiftUI) | Windows (this port, GPUI) |
 |---|---|---|
@@ -51,10 +52,10 @@ different days.
 
 ¹ The Mac command bar offers actions on the selected item (“Move WEB-5 to In Progress”); here it lists
 app commands, work items and modules, so the shot searches “new”.
-² On the Mac, New project is a page in the sidebar; here it is a dialog.
+² The shot shows the first release's dialog. New project is now a form in the sidebar, as on the Mac.
 
 Not shown: the Mac's Liquid Glass cards and the two-finger swipe between projects, which this port
-does not have (see [Not ported yet](#not-ported-yet)).
+only approaches (see [Not ported yet](#not-ported-yet)).
 
 ## Features
 
@@ -62,16 +63,27 @@ does not have (see [Not ported yet](#not-ported-yet)).
 - **Projects as spaces**: the sidebar shows one project at a time (Overview, Board, Modules, Labels,
   archived items, pins), project icons along the bottom, and a color theme per project (up to three
   colors, intensity) behind the window.
-- **Kanban or List**: Backlog first, then your lanes; drag and drop cards; add, rename (double-click),
-  retype, move and delete lanes.
+- **Kanban or List**: Backlog first, then your lanes; drag and drop cards (the others slide aside, and
+  the lane scrolls near its edges); add, rename (double-click), retype, move and delete lanes.
+- **Swimlanes**: group the board by module, priority or label (Display menu); dropping a card in a
+  cell sets its lane and its module, priority or label.
+- **Filters**: four buttons (Type, Priority, Labels, Module), each with its own Clear; type, priority
+  and labels take several values. Modules and labels reorder by drag and drop in the sidebar.
 - **Work items**: ids like `WEB-12`, 4 types, 5 priorities, colored labels, due dates, modules and
-  Markdown notes; a details panel with the **History** of every change.
+  Markdown notes shown formatted as you type (Ctrl+click opens a link); a details panel with the
+  **History** of every change, showing only the words that changed and who made it (an agent's name,
+  `cli`, or nothing for you).
+- **Git**: link a project to a local repository (Project settings), then a commit to each work item.
+  Git completes the hash and gives its date; Copy, View (`git show`) and GitHub links. The repository
+  path stays on your computer: exports leave it out.
 - **Ctrl+K**: search across all projects and a command palette.
 - **Back and forward** between pages with Alt+← / Alt+→ or the mouse's thumb buttons.
 - **Data**: one SQLite file, export everything or one project as JSON, import (merge or replace), a
   daily JSON backup in `Backups\` (14 kept).
 - **Agents**: `openboard-cli help`, or as an MCP server, `openboard-cli mcp`. The window shows their
   changes within a second (see [AGENTS.md](AGENTS.md)).
+- **Settings** in their own window, with search: light, dark or system theme, each with a Soft or
+  Bright / Deep style; page frame width, corners and grain; card density; the app icon; backups.
 - Light, dark or system theme. Window settings (theme, lanes, sidebar and panel widths, last project)
   are in `settings.json`, next to the data file.
 
@@ -104,12 +116,14 @@ keeps them out of the repository and out of the published builds.
   `OPENBOARD_SEED=demo`: with the three projects of the Mac screenshots.
 - `OPENBOARD_TEST_VIEW=items,dark,p1`: open a view at start (`home`, `items`, `list`, `task`,
   `overview`, `modules`, `labels`, `search`, `newtask`, `newproject`, `settings`, `appearance`,
-  `theme`, `project`, `light`, `dark`, `pN`).
+  `theme`, `project`, `light`, `dark`, `pN`, `tN` for its work item N).
+- `OPENBOARD_ACTOR=<name>`: the name `openboard-cli` writes in the History (default `cli`).
 
 ## Not ported yet
 
-- Notes are edited as plain Markdown, without the Mac's live preview.
-- No two-finger swipe between projects, no app icon choice, no SF Symbols icon editor (Mac icons are
-  mapped to close emoji).
-- No Liquid Glass: GPUI on Windows draws with DirectX 11 and has no backdrop blur.
+- No two-finger swipe between projects (Shift+wheel over the sidebar instead), no SF Symbols icon
+  editor (Mac icons are mapped to close Lucide icons).
+- No real Liquid Glass: GPUI on Windows draws with DirectX 11 and has no backdrop blur. Menus and
+  buttons use a translucent "glass" fill instead.
+- A dragged card does not tilt: GPUI can only rotate SVG images.
 - The command bar has no actions on the selected work item.

@@ -1,7 +1,6 @@
 //! Small view helpers shared by the sidebar, pages, board, panel and dialogs.
 
 use gpui_kit::assets::IconName as Lucide;
-use gpui_kit::component::menu::PopupMenuItem;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -27,15 +26,6 @@ pub fn call(
     move |_, window, cx| {
         let _ = view.update(cx, |this, cx| f(this, window, cx));
     }
-}
-
-/// A menu item that runs `f` on the window's state.
-pub fn item(
-    label: impl Into<SharedString>,
-    view: &View,
-    f: impl Fn(&mut OpenBoard, &mut Window, &mut Context<OpenBoard>) + 'static,
-) -> PopupMenuItem {
-    PopupMenuItem::new(label).on_click(call(view, f))
 }
 
 /// Text in the muted color.

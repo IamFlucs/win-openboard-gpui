@@ -86,6 +86,7 @@ pub const TOOLS: &[Tool] = &[
                     "priority": { "type": "string", "enum": ["none", "low", "medium", "high", "urgent"] },
                     "type": { "type": "string", "enum": ["task", "bug", "feature", "improvement"] },
                     "due": { "type": "string", "description": "YYYY-MM-DD" },
+                    "commit_id": { "type": "string", "description": "Short or full hexadecimal Git commit ID, resolved in the project's repository" },
                     "labels": { "type": "array", "items": { "type": "string" } },
                     "module": { "type": "string" },
                     "top": { "type": "boolean", "description": "Put it at the top of the lane" }
@@ -109,6 +110,7 @@ pub const TOOLS: &[Tool] = &[
                     "priority": { "type": "string", "enum": ["none", "low", "medium", "high", "urgent"] },
                     "type": { "type": "string", "enum": ["task", "bug", "feature", "improvement"] },
                     "due": { "type": "string", "description": "YYYY-MM-DD, or empty to clear" },
+                    "commit_id": { "type": "string", "description": "Short or full hexadecimal Git commit ID; empty unlinks" },
                     "labels": { "type": "array", "items": { "type": "string" } },
                     "add_labels": { "type": "array", "items": { "type": "string" } },
                     "remove_labels": { "type": "array", "items": { "type": "string" } },
@@ -128,6 +130,11 @@ pub const TOOLS: &[Tool] = &[
         description: "Bring an archived work item back to the board, in the lane it left.",
         schema: || json!({ "type": "object", "properties": { "id": { "type": "string" } }, "required": ["id"] }),
     },
+    Tool {
+        name: "set_project_repository",
+        description: "Link a project's local Git working tree. Empty path unlinks; resolved task commits remain intact. Paths are local and not exported.",
+        schema: || json!({ "type": "object", "properties": { "project": { "type": "string" }, "path": { "type": "string" } }, "required": ["project", "path"] }),
+    },
 ];
 
 /// Runs one tool. `delete_task` is here too, for the command; MCP clients don't see it.
@@ -142,6 +149,12 @@ pub fn call(store: &Arc<ProjectStore>, tool: &str, args: &Value) -> Result<Value
         "update_task" => update_task(store, &args),
         "archive_task" => archive_task(store, &args),
         "restore_task" => restore_task(store, &args),
+        "set_project_repository" => {
+            let project = project_by_key(store, &args.required("project")?)?;
+            let path = args.text("path").ok_or_else(|| CoreError::invalid("path is required (empty unlinks)."))?;
+            store.set_project_repository(project.id.clone(), Some(path))?;
+            Ok(json!({ "project": project.key, "repository": store.project_repository(project.id)? }))
+        }
         "delete_task" => delete_task(store, &args),
         other => Err(CoreError::invalid(format!("Unknown tool '{other}'."))),
     }
@@ -207,6 +220,8 @@ impl Context {
             "type": task.kind.as_str(),
             "priority": task.priority.as_str(),
             "due": task.due_date,
+            "commit_id": task.commit_id,
+            "commit_date": task.commit_date,
             "labels": task.label_ids.iter()
                 .filter_map(|id| self.labels.iter().find(|label| &label.id == id).map(|label| label.name.clone()))
                 .collect::<Vec<_>>(),
@@ -349,6 +364,7 @@ fn list_projects(store: &ProjectStore) -> Result<Value, CoreError> {
         projects.push(json!({
             "key": context.project.key,
             "name": context.project.name,
+            "repository": store.project_repository(context.project.id.clone())?,
             "open_tasks": open,
             "done_tasks": tasks.len() - open,
             "lanes": context.lanes.iter().map(|lane| json!({ "name": lane.name, "status": lane.status.as_str() })).collect::<Vec<_>>(),
@@ -397,7 +413,7 @@ fn get_task(store: &ProjectStore, args: &Args) -> Result<Value, CoreError> {
         store
             .task_history(task.id.clone())?
             .into_iter()
-            .map(|change| json!({ "at": change.at, "field": change.field, "from": change.old_value, "to": change.new_value }))
+            .map(|change| json!({ "at": change.at, "field": change.field, "from": change.old_value, "to": change.new_value, "actor": change.actor }))
             .collect::<Vec<_>>()
     );
     Ok(value)
@@ -432,8 +448,20 @@ fn create_task(store: &ProjectStore, args: &Args) -> Result<Value, CoreError> {
         crate::model::validate_date(due)?;
     }
 
+    if args.0.contains_key("commit_date") {
+        return Err(CoreError::invalid("Commit date is read-only and resolved from Git."));
+    }
+    let commit = args
+        .text("commit_id")
+        .map(|id| id.trim().to_string())
+        .filter(|id| !id.is_empty())
+        .map(|id| store.resolve_commit(context.project.id.clone(), id))
+        .transpose()?;
+
     let created = store.create_task(lane.id.clone(), args.required("title")?, args.flag("top"))?;
     let task = TaskItem {
+        commit_id: commit.as_ref().map(|c| c.id.clone()),
+        commit_date: commit.map(|c| c.timestamp),
         notes: args.text("notes").unwrap_or_default(),
         priority: priority.unwrap_or(created.priority),
         kind: kind.unwrap_or(created.kind),
@@ -468,6 +496,12 @@ fn update_task(store: &ProjectStore, args: &Args) -> Result<Value, CoreError> {
     }
     if let Some(due) = args.text("due") {
         task.due_date = if due.trim().is_empty() { None } else { Some(due.trim().to_string()) };
+    }
+    if args.0.contains_key("commit_date") {
+        return Err(CoreError::invalid("Commit date is read-only and resolved from Git."));
+    }
+    if let Some(id) = args.text("commit_id") {
+        task.commit_id = Some(id.trim().to_string()).filter(|id| !id.is_empty());
     }
     if let Some(module) = args.text("module") {
         task.module_id = context.module_id(&module)?;
@@ -527,12 +561,23 @@ pub fn handle_mcp(store: &Arc<ProjectStore>, message: &Value) -> Option<Value> {
     let method = message.get("method").and_then(Value::as_str).unwrap_or("");
     let params = message.get("params").cloned().unwrap_or(Value::Null);
     let result = match method {
-        "initialize" => Ok(json!({
-            "protocolVersion": params.get("protocolVersion").and_then(Value::as_str).unwrap_or("2025-06-18"),
-            "capabilities": { "tools": {} },
-            "serverInfo": { "name": "openboard", "version": env!("CARGO_PKG_VERSION") },
-            "instructions": guide(),
-        })),
+        "initialize" => {
+            // Changes made through this connection are recorded under the client's name.
+            let client = params
+                .get("clientInfo")
+                .and_then(|info| info.get("name"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .unwrap_or("mcp");
+            store.set_actor(client.to_string());
+            Ok(json!({
+                "protocolVersion": params.get("protocolVersion").and_then(Value::as_str).unwrap_or("2025-06-18"),
+                "capabilities": { "tools": {} },
+                "serverInfo": { "name": "openboard", "version": env!("CARGO_PKG_VERSION") },
+                "instructions": guide(),
+            }))
+        }
         "ping" => Ok(json!({})),
         "tools/list" => Ok(json!({
             "tools": TOOLS.iter().map(|tool| json!({
@@ -595,6 +640,9 @@ pub fn parse_command(args: &[String]) -> Result<Command, CoreError> {
                 "no_due" => {
                     options.insert("due".into(), json!(""));
                 }
+                "no_commit_id" | "no_commit" => {
+                    options.insert("commit_id".into(), json!(""));
+                }
                 "no_module" => {
                     options.insert("module".into(), json!(""));
                 }
@@ -635,6 +683,12 @@ pub fn parse_command(args: &[String]) -> Result<Command, CoreError> {
         "help" | "--help" | "-h" => return Ok(Command::Help),
         "mcp" => return Ok(Command::Mcp),
         "projects" => "list_projects",
+        "repository" => {
+            need(2, "repository <PROJECT> <ABSOLUTE_PATH> (an empty path \"\" unlinks)")?;
+            options.insert("project".into(), json!(positional[0]));
+            options.insert("path".into(), json!(positional[1]));
+            "set_project_repository"
+        }
         "tasks" => {
             need(1, "tasks <PROJECT> [--status S] [--label L] [--module M] [--all]")?;
             options.insert("project".into(), json!(positional[0]));
@@ -722,6 +776,23 @@ mod tests {
         store.create_label(project.id.clone(), "Design".into(), "pink".into()).unwrap();
         store.create_module(project.id.clone(), "Launch".into(), String::new()).unwrap();
         store
+    }
+
+    #[test]
+    fn commit_resolves_before_creation_and_its_date_is_read_only() {
+        let store = store();
+        let (path, id) = crate::git::test_repository();
+        run(&store, "set_project_repository", json!({ "project": "WEB", "path": path })).unwrap();
+        assert!(run(&store, "create_task", json!({ "project": "WEB", "title": "Bad", "commit_id": "deadbeef" })).is_err());
+        let created =
+            run(&store, "create_task", json!({ "project": "WEB", "title": "Good", "commit_id": &id[..7] })).unwrap();
+        assert_eq!(created["commit_id"], id);
+        assert_eq!(created["commit_date"], "2026-12-06T12:34:56+05:30");
+        let key = created["id"].as_str().unwrap().to_string();
+        assert!(run(&store, "update_task", json!({ "id": key, "commit_date": "2026-12-01" })).is_err());
+        let cleared = run(&store, "update_task", json!({ "id": key, "commit_id": "" })).unwrap();
+        assert!(cleared["commit_id"].is_null() && cleared["commit_date"].is_null());
+        std::fs::remove_dir_all(path).ok();
     }
 
     fn run(store: &Arc<ProjectStore>, tool: &str, args: Value) -> Result<Value, CoreError> {
@@ -936,7 +1007,8 @@ mod tests {
                 "create_task",
                 "update_task",
                 "archive_task",
-                "restore_task"
+                "restore_task",
+                "set_project_repository"
             ]
         );
 

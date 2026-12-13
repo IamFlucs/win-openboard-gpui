@@ -4,14 +4,19 @@
 //! with a native GPUI window instead of the macOS SwiftUI app.
 
 mod app;
+mod app_icon;
+mod new_project;
+mod swimlanes;
 mod board;
 mod data;
 mod dialogs;
+mod menus;
 mod notes;
 mod pages;
 mod panel;
 mod seed;
 mod settings;
+mod settings_window;
 mod sidebar;
 mod theme;
 mod theme_editor;
@@ -39,7 +44,8 @@ gpui_kit::assets::icon_assets!(
         CircleDollarSign, CreditCard, Banknote, ChartPie, Server, Cpu, Radio, Network, Shield, Eye, Hand, Atom,
         FlaskConical, TreePine, Mountain, Snowflake, Droplet, Bike, Sailboat, TramFront, ClipboardList, Pencil,
         StickyNote, Phone, Circle, Triangle, Box, ListFilter, Maximize2, MoonStar, ChevronLeft, Plus, ChevronsUpDown, CircleDashed,
-        ChartNoAxesColumnIncreasing, Clock
+        ChartNoAxesColumnIncreasing, Clock, CircleCheck, GitCommitHorizontal, GitCommitVertical, Ellipsis, FaceSlightlySmiling, Settings, TextCursorInput, ChevronDown,
+        CirclePlus, ArchiveRestore, RefreshCw, CornerDownRight, Unlink, Copy, CalendarClock
     ]
 );
 
@@ -86,7 +92,9 @@ fn main() {
         }
         _ => {}
     }
-    util::daily_backup(&store, &path);
+    if settings::Settings::load(&path).auto_backup {
+        util::daily_backup(&store, &path);
+    }
 
     gpui_kit::application().with_assets(AppAssets).run(move |cx: &mut App| {
         gpui_kit::init(cx);
@@ -111,13 +119,17 @@ fn main() {
         let window = gpui_kit::open_window(options, cx, move |window, cx| {
             cx.new(|cx| app::OpenBoard::new(store.clone(), path.clone(), window, cx))
         });
-        if let Err(error) = window {
-            util::fatal(&format!("OpenBoard can't open its window:\n{error}"));
-            cx.quit();
-        }
-        // One window: closing it ends the app.
-        cx.on_window_closed(|cx, _| {
-            if cx.windows().is_empty() {
+        let main = match window {
+            Ok((handle, _)) => handle.window_id(),
+            Err(error) => {
+                util::fatal(&format!("OpenBoard can't open its window:\n{error}"));
+                cx.quit();
+                return;
+            }
+        };
+        // Closing the main window ends the app, the Settings window with it.
+        cx.on_window_closed(move |cx, _| {
+            if !cx.windows().iter().any(|w| w.window_id() == main) {
                 cx.quit();
             }
         })

@@ -80,7 +80,8 @@ fn classify(line: &str, in_code: bool) -> Line<'_> {
 }
 
 /// Inline Markdown: the text with its markers taken out, and the styled ranges.
-fn inline(src: &str, palette: &Palette) -> (String, Vec<(Range<usize>, HighlightStyle)>) {
+/// Links found are added to `links`: where their text is in the result, and their address.
+fn inline(src: &str, palette: &Palette, links: &mut Vec<(Range<usize>, String)>) -> (String, Vec<(Range<usize>, HighlightStyle)>) {
     let mut out = String::with_capacity(src.len());
     let mut marks = Vec::new();
     let mut rest = src;
@@ -117,8 +118,10 @@ fn inline(src: &str, palette: &Palette) -> (String, Vec<(Range<usize>, Highlight
                 && end > 0
             {
                 // The inside can hold more Markdown (bold in italic, code in bold…).
-                let (text, inner) = inline(&body[..end], palette);
+                let mut inner_links = Vec::new();
+                let (text, inner) = inline(&body[..end], palette, &mut inner_links);
                 let start = out.len();
+                links.extend(inner_links.into_iter().map(|(r, url)| (r.start + start..r.end + start, url)));
                 out.push_str(&text);
                 marks.push((start..out.len(), style));
                 marks.extend(inner.into_iter().map(|(r, s)| (r.start + start..r.end + start, s)));
@@ -137,6 +140,7 @@ fn inline(src: &str, palette: &Palette) -> (String, Vec<(Range<usize>, Highlight
         {
             let start = out.len();
             out.push_str(&body[..close]);
+            links.push((start..out.len(), body[close + 2..close + 2 + paren].trim().to_string()));
             marks.push((
                 start..out.len(),
                 HighlightStyle {
@@ -155,9 +159,25 @@ fn inline(src: &str, palette: &Palette) -> (String, Vec<(Range<usize>, Highlight
     (out, marks)
 }
 
-fn styled(src: &str, palette: &Palette) -> StyledText {
-    let (text, marks) = inline(src, palette);
-    StyledText::new(text).with_highlights(marks)
+/// A line's text, formatted. Ctrl+click on a link opens it.
+fn styled(src: &str, palette: &Palette) -> AnyElement {
+    let mut links = Vec::new();
+    let (text, marks) = inline(src, palette, &mut links);
+    let text = StyledText::new(text).with_highlights(marks);
+    if links.is_empty() {
+        return text.into_any_element();
+    }
+    let ranges: Vec<Range<usize>> = links.iter().map(|(r, _)| r.clone()).collect();
+    let id: SharedString = format!("note-links-{src}").into();
+    InteractiveText::new(ElementId::Name(id), text)
+        .on_click(ranges, move |ix, window, cx| {
+            let m = window.modifiers();
+            if (m.control || m.platform) && let Some((_, url)) = links.get(ix) {
+                let url = if url.contains("://") || url.starts_with("mailto:") { url.clone() } else { format!("https://{url}") };
+                cx.open_url(&url);
+            }
+        })
+        .into_any_element()
 }
 
 /// The text size for a heading level, and for the body.
@@ -196,6 +216,11 @@ pub struct NotesEditor {
     text: String,
     line: Entity<TextareaState>,
     edit: Option<usize>,
+    /// The whole note is in the field, raw, because a selection reaches past one line. It goes
+    /// back to one line once the selection is empty again.
+    all: bool,
+    /// A mouse drag selecting across lines: the byte the selection started at.
+    drag: Option<usize>,
     /// The colors to draw with, set by the owner (the panel follows the project's look).
     pub palette: Palette,
     pub min_height: f32,
@@ -214,12 +239,19 @@ impl NotesEditor {
                 InputEvent::Blur => cx.defer_in(window, |this, window, cx| {
                     // Moving to another line refocuses the same field: only a real exit closes it.
                     if this.edit.is_some() && !this.line.focus_handle(cx).is_focused(window) {
+                        this.leave_all(cx);
                         this.edit = None;
                         cx.emit(NotesEvent::Blur);
                         cx.notify();
                     }
                 }),
                 _ => {}
+            }),
+            // The selection of the whole note shrank to a caret: back to editing that one line.
+            cx.observe_in(&line, window, |this, line, window, cx| {
+                if this.all && this.drag.is_none() && line.read(cx).selected_range().is_empty() {
+                    this.collapse_all(window, cx);
+                }
             }),
             // Arrows, Backspace and Delete at a line's ends: key bindings run before key listeners,
             // so the field's own handling would win; an interceptor sees the key first.
@@ -231,7 +263,7 @@ impl NotesEditor {
                 });
             }),
         ];
-        Self { text: String::new(), line, edit: None, palette: Palette::of(cx), min_height: 150., _subscriptions: subscriptions }
+        Self { text: String::new(), line, edit: None, all: false, drag: None, palette: Palette::of(cx), min_height: 150., _subscriptions: subscriptions }
     }
 
     /// Takes the keyboard at the start of the note (Tab or Down from the title).
@@ -246,6 +278,7 @@ impl NotesEditor {
     /// Replaces the whole note (another work item, or a reload), closing the line being edited.
     pub fn set_value(&mut self, text: impl Into<String>, cx: &mut Context<Self>) {
         self.text = text.into();
+        self.leave_all(cx);
         self.edit = None;
         cx.notify();
     }
@@ -307,6 +340,12 @@ impl NotesEditor {
     /// The line editor changed: write it back, and split it where Enter or a paste put line breaks.
     fn note_line_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(index) = self.edit else { return };
+        if self.all {
+            let value = self.line.read(cx).value().replace("\r\n", "\n").replace('\r', "\n");
+            self.text = value;
+            cx.emit(NotesEvent::Change);
+            return cx.notify();
+        }
         let (value, cursor) = {
             let s = self.line.read(cx);
             (s.value().replace("\r\n", "\n").replace('\r', "\n"), s.cursor())
@@ -349,8 +388,28 @@ impl NotesEditor {
     fn note_key(&mut self, keystroke: &Keystroke, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let Some(index) = self.edit else { return false };
         let m = &keystroke.modifiers;
+        if self.all {
+            // The field moves the selection itself; Escape still closes the note.
+            if keystroke.key == "escape" {
+                self.leave_all(cx);
+                self.edit = None;
+                window.blur(cx);
+                cx.emit(NotesEvent::Blur);
+                cx.notify();
+                return true;
+            }
+            return false;
+        }
         if keystroke.key == "tab" && m.shift && !m.control && !m.alt {
             return self.exit_up(window, cx);
+        }
+        if (m.control || m.platform) && !m.alt && !m.shift && keystroke.key == "a" {
+            let end = self.text.len();
+            self.enter_all(0, end, window, cx);
+            return true;
+        }
+        if m.shift && !m.control && !m.alt && !m.platform {
+            return self.extend_across(index, keystroke.key.as_str(), window, cx);
         }
         if m.control || m.alt || m.platform || m.shift {
             return false;
@@ -403,6 +462,105 @@ impl NotesEditor {
                 true
             }
             _ => false,
+        }
+    }
+
+    /// Where line `index` starts in the whole note.
+    fn line_start(&self, index: usize) -> usize {
+        self.text.split('\n').take(index).map(|l| l.len() + 1).sum()
+    }
+
+    /// The selection of the line being edited, in the whole note: (anchor, head).
+    fn line_selection(&self, index: usize, cx: &App) -> (usize, usize) {
+        let s = self.line.read(cx);
+        let range = s.selected_range();
+        let start = self.line_start(index);
+        let (anchor, head) = if s.is_selection_reversed() { (range.end, range.start) } else { (range.start, range.end) };
+        (start + anchor, start + head)
+    }
+
+    /// Shift+arrow at the edge of the line: the selection goes on into the next or previous line.
+    fn extend_across(&mut self, index: usize, key: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let lines = self.note_lines(cx);
+        let (anchor, head) = self.line_selection(index, cx);
+        let start = self.line_start(index);
+        let column = head - start;
+        let len = lines[index].len();
+        let head = match key {
+            "up" if index == 0 => 0,
+            "up" => self.line_start(index - 1) + column.min(lines[index - 1].len()),
+            "down" if index + 1 == lines.len() => self.text.len(),
+            "down" => self.line_start(index + 1) + column.min(lines[index + 1].len()),
+            "left" if column == 0 && index > 0 => start - 1,
+            "right" if column == len && index + 1 < lines.len() => start + len + 1,
+            _ => return false,
+        };
+        if head == anchor && (start..=start + len).contains(&head) {
+            return false;
+        }
+        self.enter_all(anchor, head, window, cx);
+        true
+    }
+
+    /// Puts the whole note in the field, selected from `anchor` to `head`.
+    fn enter_all(&mut self, anchor: usize, head: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.edit.is_none() {
+            self.edit = Some(0);
+        }
+        self.all = true;
+        let text = self.text.clone();
+        self.line.update(cx, |s, cx| {
+            s.set_auto_grow(1, 4000, cx);
+            s.set_value(text, window, cx);
+            s.set_selected_range_with_direction(anchor.min(head)..anchor.max(head), head < anchor, cx);
+            s.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    /// The selection is a caret again: edit the line it is on, Markdown shown everywhere else.
+    fn collapse_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let caret = self.line.read(cx).cursor().min(self.text.len());
+        let index = self.text[..caret].matches('\n').count();
+        let column = caret - self.line_start(index);
+        self.leave_all(cx);
+        self.edit_note_line(index, Some(column), window, cx);
+    }
+
+    fn leave_all(&mut self, cx: &mut Context<Self>) {
+        self.drag = None;
+        if std::mem::take(&mut self.all) {
+            self.line.update(cx, |s, cx| s.set_auto_grow(1, 30, cx));
+        }
+    }
+
+    /// A mouse drag reaching past the line being edited selects across lines.
+    fn drag_to(&mut self, position: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(index) = self.edit else { return };
+        let hit = self.line.read(cx).hit_test(position);
+        let offset = match hit.map(|h| h.area) {
+            Some(gpui_kit::component::input::InputHitArea::Text { offset, .. }) => Some(offset),
+            _ => None,
+        };
+        if !self.all {
+            // Still inside the line: the field drags its own selection.
+            if offset.is_some() {
+                return;
+            }
+            let (anchor, head) = self.line_selection(index, cx);
+            self.enter_all(anchor, head, window, cx);
+            self.drag = Some(anchor);
+            return;
+        }
+        let Some(anchor) = self.drag else { return };
+        if let Some(head) = offset {
+            self.line.update(cx, |s, cx| s.set_selected_range_with_direction(anchor.min(head)..anchor.max(head), head < anchor, cx));
+        }
+    }
+
+    fn end_drag(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.drag.take().is_some() && self.all && self.line.read(cx).selected_range().is_empty() {
+            self.collapse_all(window, cx);
         }
     }
 
@@ -470,8 +628,19 @@ impl NotesEditor {
                     .cursor_text()
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(move |this, _, window, cx| {
+                        cx.listener(move |this, e: &MouseDownEvent, window, cx| {
                             cx.stop_propagation();
+                            // Ctrl+click is for the line's links (see `styled`), not for editing.
+                            if e.modifiers.control || e.modifiers.platform {
+                                return;
+                            }
+                            // Shift+click on another line selects from the caret to it.
+                            if e.modifiers.shift && let Some(index) = this.edit {
+                                let (anchor, _) = this.line_selection(index, cx);
+                                let start = this.line_start(i);
+                                let head = if start > anchor { start + this.note_lines(cx)[i].len() } else { start };
+                                return this.enter_all(anchor, head, window, cx);
+                            }
                             this.edit_note_line(i, None, window, cx);
                         }),
                     )
@@ -479,9 +648,22 @@ impl NotesEditor {
                     .into_any_element(),
             );
         }
+        if self.all {
+            rows = vec![div()
+                .w_full()
+                .child(Textarea::new(&self.line).appearance(false).xsmall().mx(px(-4.)).text_size(px(14.)).text_color(palette.text))
+                .into_any_element()];
+        }
         let count = lines.len();
         v_flex()
             .key_context("NotesEditor")
+            .on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, window, cx| {
+                if e.pressed_button == Some(MouseButton::Left) && this.line.focus_handle(cx).is_focused(window) {
+                    this.drag_to(e.position, window, cx);
+                }
+            }))
+            .on_mouse_up(MouseButton::Left, cx.listener(|this, _, window, cx| this.end_drag(window, cx)))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(|this, _, window, cx| this.end_drag(window, cx)))
             .on_action(cx.listener(|this, _: &Bold, window, cx| this.wrap("**", window, cx)))
             .on_action(cx.listener(|this, _: &Italic, window, cx| this.wrap("_", window, cx)))
             .w_full()
@@ -494,8 +676,8 @@ impl NotesEditor {
                     div()
                         .id("note-placeholder")
                         .cursor_text()
-                        .text_color(palette.muted)
-                        .child("Add notes… (Markdown)")
+                        .text_color(crate::theme::ghost(&palette))
+                        .child("Add notes…")
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|this, _, window, cx| {

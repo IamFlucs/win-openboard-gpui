@@ -15,6 +15,8 @@ pub struct Data {
     pub modules: HashMap<String, Vec<Module>>,
     pub pins: HashMap<String, Vec<Pin>>,
     pub archived: HashMap<String, Vec<TaskItem>>,
+    /// Each project's linked Git working tree, when it has one.
+    pub repositories: HashMap<String, String>,
 }
 
 static EMPTY_LANES: Vec<Lane> = Vec::new();
@@ -35,6 +37,9 @@ impl Data {
             data.modules.insert(p.id.clone(), store.modules(p.id.clone())?);
             data.pins.insert(p.id.clone(), store.pins(p.id.clone())?);
             data.archived.insert(p.id.clone(), store.archived_tasks(p.id.clone())?);
+            if let Some(path) = store.project_repository(p.id.clone())? {
+                data.repositories.insert(p.id.clone(), path);
+            }
         }
         Ok(data)
     }

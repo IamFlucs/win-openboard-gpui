@@ -101,7 +101,7 @@ pub struct ThemeEditor {
 }
 
 impl ThemeEditor {
-    fn new(project: Project) -> Self {
+    pub fn new(project: Project) -> Self {
         let handles: Vec<Hsb> = theme::theme_colors(Some(&project)).into_iter().take(3).map(Hsb::from_hsla).collect();
         ThemeEditor {
             draft: project.clone(),
@@ -236,6 +236,14 @@ impl OpenBoard {
     /// Closes the editor and saves the theme if it changed.
     pub fn close_theme_editor(&mut self, cx: &mut Context<Self>) {
         let Some(editor) = self.theme_editor.take() else { return };
+        // A project still being made keeps its theme in the draft until Create.
+        if editor.draft.id == crate::new_project::DRAFT_ID {
+            if let Some(np) = self.new_project.as_mut() {
+                np.draft = Project { name: np.draft.name.clone(), icon: np.draft.icon.clone(), ..editor.draft };
+            }
+            cx.notify();
+            return;
+        }
         if editor.draft != editor.original {
             self.exec(cx, |s| s.update_project(editor.draft));
         }
@@ -246,6 +254,9 @@ impl OpenBoard {
     pub fn theme_preview(&self, project: Option<Project>) -> Option<Project> {
         match (&self.theme_editor, project) {
             (Some(e), Some(p)) if e.draft.id == p.id => Some(e.draft.clone()),
+            // A project being made: the window wears its theme.
+            (Some(e), Some(p)) if e.draft.id == crate::new_project::DRAFT_ID => Some(crate::new_project::themed(p, &e.draft)),
+            (_, Some(p)) if self.new_project.is_some() => self.new_project.as_ref().map(|n| crate::new_project::themed(p, &n.draft)),
             (_, p) => p,
         }
     }
@@ -647,9 +658,18 @@ impl OpenBoard {
 
 /// The grain texture over the window background, tiled from the Mac app's grain images.
 pub fn grain_layer(project: Option<&Project>, dark: bool, viewport: Size<Pixels>) -> Option<AnyElement> {
+    grain_tiles(project_grain(project), dark, viewport)
+}
+
+/// The project theme's grain, 0 to 1.
+pub fn project_grain(project: Option<&Project>) -> f32 {
+    project.map(|p| p.theme_grain).unwrap_or(0).clamp(0, 100) as f32 / 100.
+}
+
+/// Grain tiles over `viewport`, `grain` (0 to 1) strong.
+pub fn grain_tiles(grain: f32, dark: bool, viewport: Size<Pixels>) -> Option<AnyElement> {
     static LIGHT: OnceLock<Arc<Image>> = OnceLock::new();
     static DARK: OnceLock<Arc<Image>> = OnceLock::new();
-    let grain = project.map(|p| p.theme_grain).unwrap_or(0).clamp(0, 100) as f32 / 100.;
     if grain <= 0. {
         return None;
     }

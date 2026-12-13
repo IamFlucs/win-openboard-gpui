@@ -12,11 +12,12 @@ use crate::model::{
 
 const FORMAT: &str = "openboard";
 /// Version 2 added lanes, version 3 project keys, task numbers, labels, and five priorities,
-/// version 4 task types, cycles, and modules, version 5 project themes, version 6 sidebar pins, version 7 task history, version 8 archived tasks.
+/// version 4 task types, cycles, and modules, version 5 project themes, version 6 sidebar pins, version 7 task history, version 8 archived tasks,
+/// version 10 commit metadata (9 is the Mac's agent claims, which this build doesn't keep).
 /// Older files still import:
 /// tasks land in lanes by status and get keys and numbers on the way in, and projects get the
 /// default theme.
-const VERSION: u32 = 8;
+const VERSION: u32 = 10;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
 pub enum ImportMode {
@@ -161,7 +162,7 @@ pub(crate) fn import(connection: &mut Connection, json: &str, mode: ImportMode) 
     // Numbered tasks first, so tasks from older files get numbers above every number already in use.
     let (numbered, unnumbered): (Vec<&TaskItem>, Vec<&TaskItem>) = file.tasks.iter().partition(|t| t.number > 0);
     for task in &numbered {
-        place_task(&transaction, task, task.number)?;
+        place_task(&transaction, task, task.number, file.version)?;
     }
     let project_ids: HashSet<&str> = file.tasks.iter().map(|task| task.project_id.as_str()).collect();
     for project_id in &project_ids {
@@ -169,7 +170,7 @@ pub(crate) fn import(connection: &mut Connection, json: &str, mode: ImportMode) 
     }
     for task in &unnumbered {
         let number = db::take_task_number(&transaction, &task.project_id)?;
-        place_task(&transaction, task, number)?;
+        place_task(&transaction, task, number, file.version)?;
     }
     // History of tasks in the file replaces what the store had for them.
     let with_history: HashSet<&str> = file.history.iter().map(|change| change.task_id.as_str()).collect();
@@ -200,7 +201,7 @@ pub(crate) fn import(connection: &mut Connection, json: &str, mode: ImportMode) 
     Ok(ImportSummary { projects: file.projects.len() as u32, tasks: file.tasks.len() as u32 })
 }
 
-fn place_task(connection: &Connection, task: &TaskItem, number: i64) -> Result<(), CoreError> {
+fn place_task(connection: &Connection, task: &TaskItem, number: i64, version: u32) -> Result<(), CoreError> {
     if !db::project_exists(connection, &task.project_id)? {
         return Err(CoreError::import(format!(
             "Task '{}' belongs to a project that is not in the file or the store.",
@@ -213,7 +214,15 @@ fn place_task(connection: &Connection, task: &TaskItem, number: i64) -> Result<(
         task.cycle_id.clone().filter(|id| db::cycle(connection, id).is_ok_and(|c| in_project(&c.project_id)));
     let module_id =
         task.module_id.clone().filter(|id| db::module(connection, id).is_ok_and(|m| in_project(&m.project_id)));
-    let placed = TaskItem { lane_id: lane.id, number, cycle_id, module_id, ..task.clone() }.with_status(lane.status);
+    let mut placed =
+        TaskItem { lane_id: lane.id, number, cycle_id, module_id, ..task.clone() }.with_status(lane.status);
+    // An older file can't say a commit was unlinked: a task already in the store keeps its commit.
+    if version < 10
+        && let Ok(saved) = db::task(connection, &placed.id)
+    {
+        placed.commit_id = saved.commit_id;
+        placed.commit_date = saved.commit_date;
+    }
     db::upsert_task(connection, &placed)?;
     let label_ids: Vec<String> = task
         .label_ids
@@ -287,6 +296,8 @@ fn validate(file: &ExportFile) -> Result<(), CoreError> {
     }
     let mut task_ids = HashSet::new();
     for task in &file.tasks {
+        crate::model::validate_commit_metadata(task.commit_id.as_deref(), task.commit_date.as_deref())
+            .map_err(as_import_error)?;
         required_text(&task.title, "Task title").map_err(as_import_error)?;
         if let Some(due_date) = &task.due_date {
             validate_date(due_date).map_err(as_import_error)?;

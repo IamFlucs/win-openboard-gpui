@@ -34,6 +34,8 @@ pub struct Palette {
     pub selected: Hsla,
     pub nav_hover: Hsla,
     pub chip_border: Hsla,
+    /// Inside the chips on cards (labels, module, due date).
+    pub chip_bg: Hsla,
     pub progress_back: Hsla,
     /// The darker capsules in the sidebar: search and the project group.
     pub search_bg: Hsla,
@@ -42,8 +44,52 @@ pub struct Palette {
     pub tint: Option<Hsla>,
 }
 
+/// The style of each appearance (Settings → Appearance), read by every `Palette::new`.
+static LIGHT_STANDARD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static DARK_STANDARD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Sets which style Light and Dark use: Soft (softer grays) or their extreme (Bright, Deep).
+pub fn set_styles(light_standard: bool, dark_standard: bool) {
+    use std::sync::atomic::Ordering::Relaxed;
+    LIGHT_STANDARD.store(light_standard, Relaxed);
+    DARK_STANDARD.store(dark_standard, Relaxed);
+}
+
 impl Palette {
     pub fn new(dark: bool) -> Self {
+        use std::sync::atomic::Ordering::Relaxed;
+        let mut palette = Self::darker_or_lighter(dark);
+        let c = |v: u32| -> Hsla { rgb(v).into() };
+        if dark && DARK_STANDARD.load(Relaxed) {
+            // Dark › Soft: a mid gray page under dark cards.
+            palette.base = c(0x2E2E33);
+            palette.page = c(0x3A3A40);
+            palette.card = c(0x45454C);
+            palette.card_border = c(0x52525A);
+            palette.lane = c(0x424249);
+            palette.task_card = c(0x1F1F23);
+            palette.chip_bg = c(0x2C2C31);
+            palette.chip_border = c(0x3C3C44);
+            palette.progress_back = c(0x4E4E56);
+            palette.muted = c(0xA6A6B0);
+            palette.faint = c(0x7C7C86);
+        } else if !dark && LIGHT_STANDARD.load(Relaxed) {
+            // Light › Soft: white cards on a softer gray page.
+            palette.base = c(0xDCDBE1);
+            palette.page = c(0xE6E5EB);
+            palette.card_border = c(0xD4D3DB);
+            palette.lane = c(0xDAD9E0);
+            palette.chip_bg = c(0xEFEFF3);
+            palette.chip_border = c(0xD0CFD7);
+            palette.progress_back = c(0xD2D1D8);
+            palette.muted = c(0x6C6C75);
+            palette.faint = c(0x96969F);
+        }
+        palette
+    }
+
+    /// Dark › Deep and Light › Bright, the first looks.
+    fn darker_or_lighter(dark: bool) -> Self {
         let c = |v: u32| -> Hsla { rgb(v).into() };
         let white = |a: f32| hsla(0., 0., 1., a);
         let black = |a: f32| hsla(0., 0., 0., a);
@@ -55,7 +101,8 @@ impl Palette {
                 card: c(0x2C2C32),
                 card_border: c(0x3C3C44),
                 lane: c(0x28282E),
-                task_card: c(0x36363C),
+                // Cards on the page's own color, inside the lanes' lighter gray.
+                task_card: c(0x202024),
                 text: c(0xECECF0),
                 muted: c(0x9A9AA4),
                 faint: c(0x6A6A74),
@@ -66,6 +113,8 @@ impl Palette {
                 selected: white(0.14),
                 nav_hover: black(0.22),
                 chip_border: c(0x46464E),
+                // The chips keep the gray the cards had.
+                chip_bg: c(0x36363C),
                 progress_back: c(0x3C3C44),
                 search_bg: black(0.3),
                 search_text: c(0xB4B4BE),
@@ -89,6 +138,8 @@ impl Palette {
                 selected: black(0.08),
                 nav_hover: white(0.35),
                 chip_border: c(0xDADAE0),
+                // The lanes' gray, a little lighter.
+                chip_bg: c(0xF3F3F7),
                 progress_back: c(0xE1E1E6),
                 search_bg: hsla(240. / 360., 0.08, 0.12, 0.12),
                 search_text: c(0x3A3A42),
@@ -111,7 +162,66 @@ pub fn sidebar_palette(project: Option<&Project>, cx: &App) -> Palette {
         _ => Palette::of(cx),
     };
     palette.tint = project.map(project_color);
+    // The grays were picked for a plain window. On a strong theme (a light purple behind gray
+    // icons, say) they can fade into it, so they move until they read: 3:1 for icons and
+    // secondary text, 2:1 for the faintest. Every theme color is checked, as transparent as the
+    // theme is set: what shows through is unknown, so it counts as the window's own base and as
+    // a mid gray. The gray goes lighter or darker, whichever reads sooner.
+    if project.is_some() {
+        let (amount, alpha) = (theme_amount(&palette, project), theme_alpha(&palette, project));
+        let behind: Vec<Hsla> = theme_colors(project)
+            .into_iter()
+            .flat_map(|c| {
+                let themed = mix(palette.base, c, amount);
+                [mix(palette.base, themed, alpha), mix(hsla(0., 0., 0.5, 1.), themed, alpha)]
+            })
+            .collect();
+        // A dark sidebar's grays only go toward white, a light one's only toward black.
+        let lighten = palette.dark;
+        palette.muted = readable(palette.muted, &behind, 3.0, lighten);
+        palette.faint = readable(palette.faint, &behind, 2.0, lighten);
+        // A light look nearly see-through: whatever is behind decides, so the grays lean to black,
+        // all the way when it is at its most transparent.
+        if !palette.dark {
+            let min_alpha = 0.25;
+            let see_through = ((1. - alpha) / (1. - min_alpha)).clamp(0., 1.).powf(1.5);
+            palette.muted = mix(palette.muted, black(), see_through);
+            palette.faint = mix(palette.faint, black(), see_through * 0.8);
+        }
+    }
     palette
+}
+
+/// `color` as it is when it stands `ratio` to 1 against every color in `behind`; else the
+/// nearest shade toward white or black that does, or the one that comes closest.
+fn readable(color: Hsla, behind: &[Hsla], ratio: f32, lighten: bool) -> Hsla {
+    let worst = |c: Hsla| behind.iter().map(|b| contrast(c, *b)).fold(f32::MAX, f32::min);
+    let mut best = (worst(color), color);
+    for step in 0..=20 {
+        let t = step as f32 / 20.;
+        // A dark look's grays only go lighter, a light look's only darker: never to the other side.
+        for c in [mix(color, if lighten { white() } else { black() }, t)] {
+            let w = worst(c);
+            if w >= ratio {
+                return c;
+            }
+            if w > best.0 {
+                best = (w, c);
+            }
+        }
+    }
+    best.1
+}
+
+/// The WCAG contrast ratio of two colors, 1 to 21.
+fn contrast(a: Hsla, b: Hsla) -> f32 {
+    let lum = |c: Hsla| {
+        let c = c.to_rgb();
+        let ch = |v: f32| if v <= 0.03928 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) };
+        0.2126 * ch(c.r) + 0.7152 * ch(c.g) + 0.0722 * ch(c.b)
+    };
+    let (x, y) = (lum(a), lum(b));
+    (x.max(y) + 0.05) / (x.min(y) + 0.05)
 }
 
 /// A project color as a tile: lighter at the top, like the Mac app's icons.
@@ -151,6 +261,8 @@ pub fn ellipsis(color: Hsla) -> Div {
 /// A large plus of two 2 px bars, as thick as the sidebar's.
 pub fn thin_plus(size: f32, color: Hsla) -> Div {
     let t = 2.;
+    // An even size puts both bars on whole pixels, so the upright one crosses the other's middle.
+    let size = (size / 2.).round() * 2.;
     div()
         .relative()
         .size(px(size))
@@ -528,11 +640,23 @@ pub fn status_icon(status: TaskStatus, size: f32) -> impl IntoElement {
                 builder.close();
             };
             match status {
-                TaskStatus::Backlog | TaskStatus::Todo | TaskStatus::Doing => {
-                    let mut ring = PathBuilder::stroke(px(2.0));
-                    if status == TaskStatus::Backlog {
-                        ring = ring.dash_array(&[px(2.4), px(2.2)]);
+                TaskStatus::Backlog => {
+                    // Eight small dots on a ring, thinnest at three o'clock and thickening as they
+                    // go round clockwise, the thickest just right of the top.
+                    let ring = px(size * 0.36);
+                    for i in 0..8 {
+                        let a = std::f32::consts::TAU * i as f32 / 8.;
+                        let d = px(size * (0.048 + 0.006 * i as f32));
+                        let at = point(c.x + ring * a.cos(), c.y + ring * a.sin());
+                        let mut dot = PathBuilder::fill();
+                        circle_at(&mut dot, at, d);
+                        if let Ok(path) = dot.build() {
+                            window.paint_path(path, color);
+                        }
                     }
+                }
+                TaskStatus::Todo | TaskStatus::Doing => {
+                    let mut ring = PathBuilder::stroke(px(2.0));
                     circle(&mut ring, r);
                     if let Ok(path) = ring.build() {
                         window.paint_path(path, color);
@@ -549,20 +673,144 @@ pub fn status_icon(status: TaskStatus, size: f32) -> impl IntoElement {
                     }
                 }
                 TaskStatus::Done => {
+                    // A green disc with the check cut out of it: whatever is behind shows through,
+                    // light or dark.
                     let mut disc = PathBuilder::fill();
                     circle(&mut disc, r + px(0.7));
+                    let s = r * 0.5;
+                    thick_polyline(&mut disc, &[point(c.x - s, c.y), point(c.x - s * 0.2, c.y + s * 0.75), point(c.x + s, c.y - s * 0.7)], px(1.7));
                     if let Ok(path) = disc.build() {
                         window.paint_path(path, color);
                     }
-                    let s = r * 0.5;
-                    let mut check = PathBuilder::stroke(px(1.6));
-                    check.move_to(point(c.x - s, c.y));
-                    check.line_to(point(c.x - s * 0.2, c.y + s * 0.75));
-                    check.line_to(point(c.x + s, c.y - s * 0.7));
-                    if let Ok(path) = check.build() {
-                        window.paint_path(path, white());
-                    }
                 }
+            }
+        },
+    )
+    .flex_shrink_0()
+    .size(px(size))
+}
+
+/// Faint text or icons: the text color at 20 % opacity, as in "Add notes…" and "Add commit…".
+pub fn ghost(palette: &Palette) -> Hsla {
+    palette.text.opacity(0.2)
+}
+
+/// A circle as its own closed shape in a path.
+fn circle_at(builder: &mut PathBuilder, c: Point<Pixels>, r: Pixels) {
+    builder.move_to(point(c.x, c.y - r));
+    builder.arc_to(point(r, r), px(0.), false, true, point(c.x, c.y + r));
+    builder.arc_to(point(r, r), px(0.), false, true, point(c.x, c.y - r));
+    builder.close();
+}
+
+/// A line through these points, `width` thick, as a closed shape: inside a filled shape it cuts
+/// a hole, since paths fill even-odd.
+fn thick_polyline(builder: &mut PathBuilder, pts: &[Point<Pixels>], width: Pixels) {
+    let h = f32::from(width) / 2.;
+    let f = |p: Point<Pixels>| (f32::from(p.x), f32::from(p.y));
+    let normal = |a: (f32, f32), b: (f32, f32)| {
+        let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+        let len = (dx * dx + dy * dy).sqrt().max(0.001);
+        (-dy / len, dx / len)
+    };
+    let p: Vec<(f32, f32)> = pts.iter().map(|x| f(*x)).collect();
+    let n = p.len();
+    // Each point's offset: a segment's normal at the ends, the mitre where two meet.
+    let offset = |i: usize| -> (f32, f32) {
+        if i == 0 {
+            normal(p[0], p[1])
+        } else if i == n - 1 {
+            normal(p[n - 2], p[n - 1])
+        } else {
+            let (a, b) = (normal(p[i - 1], p[i]), normal(p[i], p[i + 1]));
+            let (mx, my) = (a.0 + b.0, a.1 + b.1);
+            let dot = (mx * a.0 + my * a.1).max(0.3);
+            (mx / dot, my / dot)
+        }
+    };
+    let side: Vec<Point<Pixels>> = (0..n).map(|i| { let o = offset(i); point(px(p[i].0 + o.0 * h), px(p[i].1 + o.1 * h)) }).collect();
+    let other: Vec<Point<Pixels>> = (0..n).rev().map(|i| { let o = offset(i); point(px(p[i].0 - o.0 * h), px(p[i].1 - o.1 * h)) }).collect();
+    builder.move_to(side[0]);
+    for q in side.iter().skip(1).chain(other.iter()) {
+        builder.line_to(*q);
+    }
+    builder.close();
+}
+
+/// A rounded rectangle as its own closed shape in a path.
+fn rounded_rect(builder: &mut PathBuilder, b: Bounds<Pixels>, r: Pixels) {
+    let (l, t, rt, bt) = (b.left(), b.top(), b.right(), b.bottom());
+    builder.move_to(point(l + r, t));
+    builder.line_to(point(rt - r, t));
+    builder.arc_to(point(r, r), px(0.), false, true, point(rt, t + r));
+    builder.line_to(point(rt, bt - r));
+    builder.arc_to(point(r, r), px(0.), false, true, point(rt - r, bt));
+    builder.line_to(point(l + r, bt));
+    builder.arc_to(point(r, r), px(0.), false, true, point(l, bt - r));
+    builder.line_to(point(l, t + r));
+    builder.arc_to(point(r, r), px(0.), false, true, point(l + r, t));
+    builder.close();
+}
+
+/// Four signal bars all lit in one color: the toolbar's priority filter.
+pub fn priority_bars(color: Hsla) -> Div {
+    div().flex_shrink_0().w(px(16.)).h(px(14.)).flex().items_end().justify_center().gap(px(1.2)).pb(px(1.)).children((0..4).map(move |i| {
+        div().w(px(3.)).h(px(4.0 + i as f32 * 2.6)).rounded_full().bg(color)
+    }))
+}
+
+/// Committed: a path from one dot, over an arch and through a dip, rising dashed to another dot.
+pub fn committed_icon(color: Hsla, size: f32) -> impl IntoElement {
+    canvas(
+        |_, _, _| {},
+        move |b, _, window, _| {
+            let u = size / 16.;
+            let at = |x: f32, y: f32| point(b.left() + px(x * u), b.top() + px(y * u));
+            let mut line = PathBuilder::stroke(px(1.3 * u));
+            line.move_to(at(3., 12.));
+            line.line_to(at(3., 6.));
+            line.arc_to(point(px(2.5 * u), px(2.5 * u)), px(0.), false, true, at(8., 6.));
+            line.line_to(at(8., 10.));
+            line.arc_to(point(px(2.5 * u), px(2.5 * u)), px(0.), false, false, at(13., 10.));
+            line.line_to(at(13., 9.));
+            if let Ok(path) = line.build() {
+                window.paint_path(path, color);
+            }
+            let mut dash = PathBuilder::stroke(px(1.3 * u)).dash_array(&[px(1.2 * u), px(1.2 * u)]);
+            dash.move_to(at(13., 9.));
+            dash.line_to(at(13., 6.));
+            if let Ok(path) = dash.build() {
+                window.paint_path(path, color);
+            }
+            let mut dots = PathBuilder::fill();
+            circle_at(&mut dots, at(3., 12.5), px(1.9 * u));
+            circle_at(&mut dots, at(13., 4.), px(1.9 * u));
+            if let Ok(path) = dots.build() {
+                window.paint_path(path, color);
+            }
+        },
+    )
+    .flex_shrink_0()
+    .size(px(size))
+}
+
+/// Commit ID: a line through a solid dot.
+pub fn commit_id_icon(color: Hsla, size: f32) -> impl IntoElement {
+    canvas(
+        |_, _, _| {},
+        move |b, _, window, _| {
+            let c = b.center();
+            let u = size / 16.;
+            let mut line = PathBuilder::stroke(px(1.4 * u));
+            line.move_to(point(b.left() + px(0.5 * u), c.y));
+            line.line_to(point(b.right() - px(0.5 * u), c.y));
+            if let Ok(path) = line.build() {
+                window.paint_path(path, color);
+            }
+            let mut dot = PathBuilder::fill();
+            circle_at(&mut dot, c, px(3.4 * u));
+            if let Ok(path) = dot.build() {
+                window.paint_path(path, color);
             }
         },
     )
@@ -573,9 +821,9 @@ pub fn status_icon(status: TaskStatus, size: f32) -> impl IntoElement {
 pub fn priority_color(p: Priority) -> Hsla {
     match p {
         Priority::NoPriority => rgb8(150, 150, 150),
-        Priority::Low => rgb8(0, 122, 255),
-        Priority::Medium => rgb8(242, 190, 0),
-        Priority::High => rgb8(255, 149, 0),
+        Priority::Low => rgb8(0x00, 0x91, 0xff),
+        Priority::Medium => rgb8(0xff, 0xd6, 0x00),
+        Priority::High => rgb8(0xff, 0x92, 0x30),
         Priority::Urgent => rgb8(255, 59, 48),
     }
 }
@@ -593,34 +841,51 @@ pub fn priority_name(p: Priority) -> &'static str {
 /// Signal bars, or a red "!" tile for Urgent.
 pub fn priority_icon(p: Priority, palette: &Palette) -> Div {
     if p == Priority::Urgent {
-        // A red tile with the mark cut out of it: a stem and a round dot well apart, in white on a
-        // light theme and black on a dark one.
-        let hole = if palette.dark { black() } else { white() };
-        let size = 15.;
-        return div()
-            .flex_shrink_0()
-            .relative()
-            .size(px(size))
-            .rounded(px(3.5))
-            .bg(priority_color(p))
-            // Stem and dot share one 3 px column on whole pixels, so they round to the same pixels
-            // and line up exactly: stem rows 2–8, a 2 px gap, dot rows 10–13.
-            .child(div().absolute().left(px(6.)).top(px(2.)).w(px(3.)).h(px(6.)).rounded(px(1.5)).bg(hole))
-            .child(div().absolute().left(px(6.)).top(px(10.)).size(px(3.)).rounded_full().bg(hole));
+        // A red tile with the mark cut out of it, so the background shows through on any theme:
+        // a 2 px stem narrowing a little toward the bottom, a short gap, then the dot, on whole
+        // pixels of an even-sized tile so they sit centered.
+        let color = rgb8(255, 66, 69);
+        return div().flex_shrink_0().size(px(16.)).child(
+            canvas(
+                |_, _, _| {},
+                move |b, _, window, _| {
+                    let (x, y) = (b.left().round(), b.top().round());
+                    let at = |px_: f32, py_: f32| point(x + px(px_), y + px(py_));
+                    let mut tile = PathBuilder::fill();
+                    rounded_rect(&mut tile, Bounds::new(at(0., 0.), size(px(16.), px(16.))), px(3.8));
+                    tile.move_to(at(6.9, 3.6));
+                    tile.line_to(at(9.1, 3.6));
+                    tile.line_to(at(8.85, 8.9));
+                    tile.line_to(at(7.15, 8.9));
+                    tile.close();
+                    rounded_rect(&mut tile, Bounds::new(at(7., 10.2), size(px(2.), px(1.9))), px(0.5));
+                    if let Ok(path) = tile.build() {
+                        window.paint_path(path, color);
+                    }
+                },
+            )
+            .size_full(),
+        );
     }
     let level = match p {
-        Priority::Low => 1,
-        Priority::Medium => 2,
-        Priority::High => 3,
+        Priority::Low => 2,
+        Priority::Medium => 3,
+        Priority::High => 4,
         _ => 0,
     };
-    let dim = palette.faint.opacity(0.6);
+    // The unlit bars carry a shade of the priority's color.
+    let dim = match (p, palette.dark) {
+        (Priority::Low, true) => rgb8(0x1c, 0x48, 0x69),
+        (Priority::Medium, true) => rgb8(0x69, 0x5c, 0x1c),
+        (Priority::Low | Priority::Medium, false) => priority_color(p).opacity(0.28),
+        _ => palette.faint.opacity(0.6),
+    };
     // Four bars, wide enough for their color to read at a glance.
     div().flex_shrink_0().w(px(16.)).h(px(14.)).flex().items_end().justify_center().gap(px(1.2)).pb(px(1.)).children((0..4).map(|i| {
         div()
             .w(px(3.))
             .h(px(4.0 + i as f32 * 2.6))
-            .rounded(px(1.))
+            .rounded_full()
             .bg(if i < level { priority_color(p) } else { dim })
     }))
 }
@@ -659,9 +924,11 @@ pub fn kind_icon(kind: TaskKind) -> Icon {
 // ----- Small parts -----
 
 /// A Lucide icon at a given size and color.
-pub fn icon(name: impl Into<Icon>, size: f32, color: Hsla) -> Icon {
+pub fn icon<N: Into<Icon> + 'static>(name: N, size: f32, color: Hsla) -> Icon {
+    // The label tag faces right, its point to the left, as on the Mac.
+    let flip = (&name as &dyn std::any::Any).downcast_ref::<Lucide>().is_some_and(|n| *n == Lucide::Tag);
     let icon: Icon = name.into();
-    icon.size(px(size)).text_color(color)
+    icon.size(px(size)).text_color(color).when(flip, |i| i.transform(Transformation::scale(gpui_kit::size(-1., 1.))))
 }
 
 pub fn ui_icon(name: IconName, size: f32, color: Hsla) -> Icon {
@@ -678,6 +945,7 @@ pub fn chip(palette: &Palette) -> Div {
         .h(px(20.))
         .px(px(6.))
         .rounded(px(6.))
+        .bg(palette.chip_bg)
         .border_1()
         .border_color(palette.chip_border)
         .text_size(px(12.))

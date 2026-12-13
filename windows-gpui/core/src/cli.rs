@@ -37,16 +37,27 @@ pub fn run(mut args: Vec<String>) -> i32 {
         Err(error) => return fail(&error.to_string()),
     };
     match command {
-        Command::Mcp => serve_mcp(&store),
-        Command::Tool(tool, arguments) => match agent::call(&store, tool, &arguments) {
-            Ok(value) => {
-                println!("{}", serde_json::to_string_pretty(&value).unwrap_or_default());
-                0
+        Command::Mcp => {
+            store.set_actor("mcp".into());
+            serve_mcp(&store)
+        }
+        Command::Tool(tool, arguments) => {
+            store.set_actor(cli_actor(std::env::var("OPENBOARD_ACTOR").ok()));
+            match agent::call(&store, tool, &arguments) {
+                Ok(value) => {
+                    println!("{}", serde_json::to_string_pretty(&value).unwrap_or_default());
+                    0
+                }
+                Err(error) => fail(&error.to_string()),
             }
-            Err(error) => fail(&error.to_string()),
-        },
+        }
         Command::Help | Command::Refused(_) => 0,
     }
+}
+
+/// Who CLI changes are recorded as: `OPENBOARD_ACTOR` when set, else "cli".
+pub(crate) fn cli_actor(value: Option<String>) -> String {
+    value.map(|v| v.trim().to_string()).filter(|v| !v.is_empty()).unwrap_or_else(|| "cli".into())
 }
 
 /// MCP over stdio: one JSON-RPC message per line in, one per line out.

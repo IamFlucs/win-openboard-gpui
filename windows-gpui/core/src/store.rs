@@ -37,6 +37,14 @@ impl ProjectStore {
         Ok(Arc::new(Self { connection: Mutex::new(connection) }))
     }
 
+    /// Records this process's later changes as made by `actor`: the CLI, or an MCP client's
+    /// name. The app leaves it empty, meaning "you".
+    pub fn set_actor(&self, actor: String) {
+        if let Ok(mut current) = ACTOR.lock() {
+            *current = actor.trim().to_string();
+        }
+    }
+
     pub fn projects(&self, include_archived: bool) -> Result<Vec<Project>, CoreError> {
         db::projects(&self.connection(), include_archived)
     }
@@ -382,6 +390,8 @@ impl ProjectStore {
             sort_order: 0,
             created_at: db::now_millis(),
             completed_at: None,
+            commit_id: None,
+            commit_date: None,
             label_ids: Vec::new(),
             kind: TaskKind::Task,
             cycle_id: None,
@@ -409,8 +419,27 @@ impl ProjectStore {
         if let Some(due_date) = &task.due_date {
             validate_date(due_date)?;
         }
-        let connection = self.connection();
+        let mut handle = self.connection();
+        // Read and write in one transaction, so a save can't put back what another program changed
+        // in between.
+        let connection = handle.transaction()?;
         let saved = db::task(&connection, &task.id)?;
+        let (commit_id, commit_date) = if task.commit_id == saved.commit_id {
+            // A timestamp comes from Git, never edited on its own.
+            if task.commit_date != saved.commit_date {
+                return Err(CoreError::invalid(
+                    "Commit timestamps are read-only; change the commit ID to link another commit.",
+                ));
+            }
+            (saved.commit_id.clone(), saved.commit_date.clone())
+        } else if let Some(id) = task.commit_id.as_deref().map(str::trim).filter(|id| !id.is_empty()) {
+            let path = db::project_repository(&connection, &saved.project_id)?
+                .ok_or_else(|| CoreError::invalid("Link a local Git repository in Project Settings first."))?;
+            let commit = crate::git::resolve(&path, id)?;
+            (Some(commit.id), Some(commit.timestamp))
+        } else {
+            (None, None)
+        };
         if let Some(cycle_id) = &task.cycle_id
             && db::cycle(&connection, cycle_id)?.project_id != saved.project_id
         {
@@ -427,13 +456,56 @@ impl ProjectStore {
             kind: task.kind,
             priority: task.priority,
             due_date: task.due_date,
+            commit_id,
+            commit_date,
             cycle_id: task.cycle_id,
             module_id: task.module_id,
             ..saved.clone()
         };
         db::upsert_task(&connection, &edited)?;
         record_edits(&connection, &saved, &edited)?;
+        connection.commit()?;
         Ok(edited)
+    }
+
+    /// The project's local Git working tree. A path of this machine, left out of exports.
+    pub fn project_repository(&self, project_id: String) -> Result<Option<String>, CoreError> {
+        let connection = self.connection();
+        db::project(&connection, &project_id)?;
+        db::project_repository(&connection, &project_id)
+    }
+
+    /// Links the project to a Git working tree (stored as Git's top folder), or unlinks it with `None`
+    /// or an empty path. Commits already resolved on tasks stay.
+    pub fn set_project_repository(&self, project_id: String, path: Option<String>) -> Result<(), CoreError> {
+        let path = path.filter(|p| !p.trim().is_empty()).map(|p| crate::git::repository(p.trim())).transpose()?;
+        let connection = self.connection();
+        db::project(&connection, &project_id)?;
+        match path {
+            Some(path) => connection.execute(
+                "INSERT INTO project_repository (project_id, path) VALUES (?1, ?2)
+                 ON CONFLICT (project_id) DO UPDATE SET path = excluded.path",
+                [&project_id, &path],
+            )?,
+            None => connection.execute("DELETE FROM project_repository WHERE project_id = ?1", [&project_id])?,
+        };
+        Ok(())
+    }
+
+    /// `git show` of a commit, read from the project's repository.
+    pub fn commit_details(&self, project_id: String, id: String) -> Result<crate::CommitDetails, CoreError> {
+        let path = self
+            .project_repository(project_id)?
+            .ok_or_else(|| CoreError::invalid("Link a local Git repository in Project Settings first."))?;
+        crate::git::details(&path, &id)
+    }
+
+    /// A commit ID, short or full, resolved to the full hash and its committer timestamp.
+    pub fn resolve_commit(&self, project_id: String, id: String) -> Result<crate::GitCommit, CoreError> {
+        let path = self
+            .project_repository(project_id)?
+            .ok_or_else(|| CoreError::invalid("Link a local Git repository in Project Settings first."))?;
+        crate::git::resolve(&path, id.trim())
     }
 
     /// Searches every active project: projects, tasks (up to `limit`), cycles, and modules.
@@ -529,6 +601,23 @@ impl ProjectStore {
             Module { name, description: module.description.trim().to_string(), ..db::module(&connection, &module.id)? };
         db::upsert_module(&connection, &updated)?;
         Ok(updated)
+    }
+
+    /// Moves a module to `index` among its project's modules and returns them in the new order.
+    pub fn move_module(&self, id: String, index: u32) -> Result<Vec<Module>, CoreError> {
+        let mut connection = self.connection();
+        let transaction = connection.transaction()?;
+        let module = db::module(&transaction, &id)?;
+        let mut order: Vec<String> = db::modules(&transaction, Some(&module.project_id))?
+            .into_iter()
+            .map(|other| other.id)
+            .filter(|other| *other != id)
+            .collect();
+        order.insert((index as usize).min(order.len()), id);
+        db::set_module_order(&transaction, &order)?;
+        let modules = db::modules(&transaction, Some(&module.project_id))?;
+        transaction.commit()?;
+        Ok(modules)
     }
 
     /// Deletes the module; its tasks stay and leave the module.
@@ -693,8 +782,16 @@ fn record(connection: &Connection, task_id: &str, field: &str, old: &str, new: &
             field: field.into(),
             old_value: old.into(),
             new_value: new.into(),
+            actor: current_actor(),
         },
     )
+}
+
+/// Who this process's changes are recorded as: empty in the app, set by the CLI and MCP server.
+static ACTOR: Mutex<String> = Mutex::new(String::new());
+
+fn current_actor() -> String {
+    ACTOR.lock().map(|a| a.clone()).unwrap_or_default()
 }
 
 /// One history entry per field that changed.
@@ -706,8 +803,9 @@ const TEXT_EDIT_WINDOW_MS: i64 = 60_000;
 /// so History shows "before → after" once. Typed back to where it began, the entry goes away.
 fn record_text(connection: &Connection, task_id: &str, field: &str, old: &str, new: &str) -> Result<(), CoreError> {
     let now = db::now_millis();
-    if let Some((seq, at, last_field, first_value)) = db::latest_change(connection, task_id)?
+    if let Some((seq, at, last_field, first_value, actor)) = db::latest_change(connection, task_id)?
         && last_field == field
+        && actor == current_actor()
         && now - at < TEXT_EDIT_WINDOW_MS
     {
         return if first_value == new {
@@ -741,6 +839,13 @@ fn record_edits(connection: &Connection, saved: &TaskItem, edited: &TaskItem) ->
             saved.due_date.as_deref().unwrap_or(""),
             edited.due_date.as_deref().unwrap_or(""),
         )?;
+    }
+    for (field, old, new) in
+        [("commit ID", &saved.commit_id, &edited.commit_id), ("commit date", &saved.commit_date, &edited.commit_date)]
+    {
+        if old != new {
+            record(connection, id, field, old.as_deref().unwrap_or(""), new.as_deref().unwrap_or(""))?;
+        }
     }
     if saved.module_id != edited.module_id {
         let name = |id: &Option<String>| {
@@ -1164,6 +1269,61 @@ mod tests {
         assert_eq!(names(store.projects(true).unwrap()), ["B", "A", "C", "Old"]);
         assert!(matches!(store.move_project(archived.id, 0), Err(CoreError::InvalidInput { .. })));
         let _ = b;
+    }
+
+    #[test]
+    fn move_module_reorders_within_its_project() {
+        let store = store();
+        let project = store.create_project("Test".into()).unwrap();
+        let other = store.create_project("Other".into()).unwrap();
+        let a = store.create_module(project.id.clone(), "A".into(), String::new()).unwrap();
+        store.create_module(project.id.clone(), "B".into(), String::new()).unwrap();
+        let c = store.create_module(project.id.clone(), "C".into(), String::new()).unwrap();
+        store.create_module(other.id.clone(), "X".into(), String::new()).unwrap();
+        let names = |modules: Vec<Module>| modules.into_iter().map(|m| m.name).collect::<Vec<_>>();
+        assert_eq!(names(store.move_module(c.id.clone(), 0).unwrap()), ["C", "A", "B"]);
+        assert_eq!(names(store.move_module(c.id, 9).unwrap()), ["A", "B", "C"]);
+        assert_eq!(names(store.move_module(a.id, 1).unwrap()), ["B", "A", "C"]);
+        assert_eq!(names(store.modules(other.id).unwrap()), ["X"]);
+    }
+
+    #[test]
+    fn git_reference_is_read_only_offline_and_survives_export() {
+        let store = store();
+        let project = store.create_project("Test".into()).unwrap();
+        let (path, id) = crate::git::test_repository();
+        store.set_project_repository(project.id.clone(), Some(path.clone())).unwrap();
+        let mut task = store.create_task(lane(&store, &project, TaskStatus::Todo).id, "Ship".into(), false).unwrap();
+        task.commit_id = Some(id[..7].into());
+        task = store.update_task(task).unwrap();
+        assert_eq!(task.commit_id.as_deref(), Some(id.as_str()));
+        assert_eq!(task.commit_date.as_deref(), Some("2026-12-06T12:34:56+05:30"));
+        // A file from before commits can't unlink one.
+        let mut legacy: serde_json::Value = serde_json::from_str(&store.export_json().unwrap()).unwrap();
+        legacy["version"] = 8.into();
+        let old_task = legacy["tasks"][0].as_object_mut().unwrap();
+        old_task.remove("commit_id");
+        old_task.remove("commit_date");
+        store.import_json(legacy.to_string(), ImportMode::Merge).unwrap();
+        let merged = store.tasks(project.id.clone()).unwrap().remove(0);
+        assert_eq!(merged.commit_id, task.commit_id);
+        let mut forged = task.clone();
+        forged.commit_date = Some("2020-01-01T00:00:00+00:00".into());
+        assert!(store.update_task(forged).is_err());
+        // Without the repository the task still edits; its commit stays.
+        store.set_project_repository(project.id.clone(), None).unwrap();
+        std::fs::remove_dir_all(path).ok();
+        task.title = "Still editable offline".into();
+        task = store.update_task(task).unwrap();
+        assert_eq!(task.commit_date.as_deref(), Some("2026-12-06T12:34:56+05:30"));
+        let imported = ProjectStore::open(IN_MEMORY.into()).unwrap();
+        imported.import_json(store.export_json().unwrap(), ImportMode::Replace).unwrap();
+        assert_eq!(imported.tasks(project.id.clone()).unwrap()[0].commit_id, task.commit_id);
+        assert!(imported.project_repository(project.id).unwrap().is_none());
+        let cleared = store.update_task(TaskItem { commit_id: None, ..task.clone() }).unwrap();
+        assert!(cleared.commit_date.is_none());
+        let history = store.task_history(task.id).unwrap();
+        assert_eq!(history.iter().filter(|change| change.field == "commit ID").count(), 2);
     }
 
     #[test]
